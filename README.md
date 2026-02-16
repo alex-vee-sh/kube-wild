@@ -53,7 +53,7 @@ Usage
 
 `kubectl wild (get|delete|describe|top) [resource] [pattern] [flags...] [-- extra]`
 
-Always quote your patterns to prevent your shell from expanding them.
+Always quote your patterns to prevent your shell from expanding them. In glob mode, a bare pattern with no `*` or `?` is treated as a **prefix** (stern-style): e.g. `kubectl wild get pods x` matches all pods whose name starts with `x`.
 
 Key flags:
 
@@ -72,6 +72,9 @@ Examples:
 ```bash
 # Defaults: resource pods, pattern * in current namespace
 kubectl wild get
+
+# Stern-style: match pods whose name starts with x (no need to type x*)
+kubectl wild get pods x -n default
 
 # Glob match in a namespace
 kubectl wild get pods 'a*' -n default

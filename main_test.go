@@ -154,6 +154,25 @@ func TestRunCommand_WithShortcutResourceAndStatus(t *testing.T) {
 	}
 }
 
+func TestParseDuration_Days(t *testing.T) {
+	// parseDuration is in args.go; test via parseArgs for --older-than/--younger-than
+	opts, err := parseArgs([]string{"get", "pods", "--older-than", "7d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 7 * 24 * time.Hour
+	if opts.OlderThan != want {
+		t.Fatalf("expected OlderThan 7d = %v, got %v", want, opts.OlderThan)
+	}
+	opts2, err := parseArgs([]string{"get", "pods", "--younger-than", "1d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts2.YoungerThan != 24*time.Hour {
+		t.Fatalf("expected YoungerThan 1d = 24h, got %v", opts2.YoungerThan)
+	}
+}
+
 func TestParseArgs_AgeStatusFlags(t *testing.T) {
 	opts, err := parseArgs([]string{"get", "pods", "*", "--older-than", "15m", "--younger-than", "2h", "--pod-status", "CrashLoopBackOff"})
 	if err != nil {
@@ -383,6 +402,33 @@ func TestPrefixRemovesDefaultInclude(t *testing.T) {
 	}
 }
 
+func TestSternLikeGlobPrefix(t *testing.T) {
+	// Stern-like: bare pattern "x" in glob mode becomes "x*" (match pods starting with x).
+	opts, err := parseArgs([]string{"get", "pods", "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts.Include) != 1 || opts.Include[0] != "x*" {
+		t.Fatalf("expected Include [x*], got %+v", opts.Include)
+	}
+	// Patterns that already contain glob chars are unchanged.
+	opts2, err := parseArgs([]string{"get", "pods", "api-*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts2.Include) != 1 || opts2.Include[0] != "api-*" {
+		t.Fatalf("expected Include [api-*], got %+v", opts2.Include)
+	}
+	// Default "*" stays "*".
+	opts3, err := parseArgs([]string{"get", "pods"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts3.Include) != 1 || opts3.Include[0] != "*" {
+		t.Fatalf("expected default Include [*], got %+v", opts3.Include)
+	}
+}
+
 func TestMatcher_Glob_IncludeExclude(t *testing.T) {
 	m := Matcher{Mode: MatchGlob, Includes: []string{"a*", "*b"}, Excludes: []string{"ab?"}}
 	if !m.Matches("ax") {
@@ -449,6 +495,18 @@ func TestDiscover_ErrorSurface(t *testing.T) {
 	_, err := discoverNames(fr, "pods", nil)
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatal("expected surfaced error")
+	}
+}
+
+func TestRunCommand_InvalidRegexReturnsError(t *testing.T) {
+	fr := &fakeRunner{outputs: map[string]string{"get pods -o json": discoveryJSON("a1")}, errs: map[string]error{}}
+	opts := CLIOptions{Verb: VerbGet, Resource: "pods", Include: []string{"[invalid"}, Mode: MatchRegex}
+	err := runCommand(fr, opts)
+	if err == nil {
+		t.Fatal("expected error for invalid include regex")
+	}
+	if !strings.Contains(err.Error(), "invalid include regex") && !strings.Contains(err.Error(), "regexp") {
+		t.Fatalf("expected error to mention regex, got: %v", err)
 	}
 }
 
@@ -1162,6 +1220,22 @@ func TestResolveCanonical_PassThroughGroupQualified(t *testing.T) {
 	}
 }
 
+func TestResolveCanonical_AmbiguousShortnameWarnsAndPicksFirst(t *testing.T) {
+	clearResourceCaches()
+	defer clearResourceCaches()
+	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
+	// Table: two resources with same shortname "w" in different API groups
+	fr.outputs["api-resources --verbs=list"] = "NAME     SHORTNAMES   APIGROUP    NAMESPACED   KIND\nwidgets  w            wg.a.com    true         Widget\ngadgets  w            wg.b.com    true         Gadget\n"
+	got, err := resolveCanonicalResource(fr, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sorted canonicals: gadgets.wg.b.com, widgets.wg.a.com → first is gadgets.wg.b.com
+	if got != "gadgets.wg.b.com" {
+		t.Fatalf("expected first canonical when ambiguous, got %s", got)
+	}
+}
+
 func TestIsResourceNamespaced_NamespacedTrue(t *testing.T) {
 	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
 	fr.outputs["api-resources -o name --verbs=list --namespaced=true"] = "configmaps\n"
@@ -1353,7 +1427,7 @@ func TestFilterOutputFlags_EqualsForms(t *testing.T) {
 
 func TestRunBatched_Logs(t *testing.T) {
 	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	if err := runBatched(fr, "logs", "pods", []string{"p1", "p2"}, nil, nil, 10, false); err != nil {
+	if err := runBatched(fr, "logs", "pods", []string{"p1", "p2"}, nil, nil, 10, false, false); err != nil {
 		t.Fatal(err)
 	}
 	// Expect two calls: logs p1 and logs p2
