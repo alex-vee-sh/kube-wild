@@ -289,20 +289,20 @@ func parseArgs(argv []string) (CLIOptions, error) {
 			if i+1 >= len(flags) {
 				return opts, fmt.Errorf("--older-than requires a duration value (e.g., 15m, 2h, 7d)")
 			}
-			d, err := time.ParseDuration(flags[i+1])
+			d, err := parseDuration(flags[i+1])
 			if err != nil {
-				return opts, fmt.Errorf("invalid duration for --older-than")
+				return opts, fmt.Errorf("invalid duration for --older-than: %w", err)
 			}
 			opts.OlderThan = d
 			i++
 			continue
 		case "--younger-than":
 			if i+1 >= len(flags) {
-				return opts, fmt.Errorf("--younger-than requires a duration value")
+				return opts, fmt.Errorf("--younger-than requires a duration value (e.g., 15m, 2h, 7d)")
 			}
-			d, err := time.ParseDuration(flags[i+1])
+			d, err := parseDuration(flags[i+1])
 			if err != nil {
-				return opts, fmt.Errorf("invalid duration for --younger-than")
+				return opts, fmt.Errorf("invalid duration for --younger-than: %w", err)
 			}
 			opts.YoungerThan = d
 			i++
@@ -584,6 +584,17 @@ func parseArgs(argv []string) (CLIOptions, error) {
 		// Remove the first entry which is the default
 		opts.Include = opts.Include[1:]
 	}
+
+	// Stern-like behavior: in glob mode, a pattern with no wildcards is treated as prefix.
+	// e.g. "kubectl wild get pods x" matches xabx, xyzp, x123 (same as stern x).
+	if opts.Mode == MatchGlob {
+		for i := range opts.Include {
+			if !containsGlob(opts.Include[i]) && opts.Include[i] != "*" {
+				opts.Include[i] = opts.Include[i] + "*"
+			}
+		}
+	}
+
 	opts.ExtraFinal = append(opts.ExtraFinal, tail...)
 
 	return opts, nil
@@ -596,6 +607,19 @@ func indexOf(ss []string, s string) int {
 		}
 	}
 	return -1
+}
+
+// parseDuration parses a duration string. Supports Go units (h, m, s, etc.) and "d" for days (e.g. 7d).
+func parseDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if len(s) > 0 && s[len(s)-1] == 'd' {
+		n, err := strconv.ParseFloat(strings.TrimSpace(s[:len(s)-1]), 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid days value %q", s)
+		}
+		return time.Duration(n * 24 * float64(time.Hour)), nil
+	}
+	return time.ParseDuration(s)
 }
 
 // containsGlob returns true if s contains shell-style glob characters.

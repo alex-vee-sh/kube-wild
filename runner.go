@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -191,41 +192,53 @@ func resolveCanonicalResource(runner Runner, resource string) (string, error) {
 		}
 		rows = append(rows, row{name: strings.ToLower(name), apigroup: strings.ToLower(apigroup), kind: strings.ToLower(kind), shorts: toLowerSlice(shorts)})
 	}
-	// Try to match lower against canonical name, name, any shortname, or kind
-	// Prefer exact group-qualified canonical first if possible
+	// Collect all matching canonicals (same shortname/kind can exist in multiple API groups)
+	var matches []string
+	seen := map[string]bool{}
+	add := func(c string) {
+		if c != "" && !seen[c] {
+			seen[c] = true
+			matches = append(matches, c)
+		}
+	}
 	for _, r := range rows {
 		canonical := r.name
 		if r.apigroup != "" && r.apigroup != "<none>" && r.apigroup != "core" {
 			canonical = canonical + "." + r.apigroup
 		}
 		if lower == canonical || lower == r.name {
-			resourceCanonicalCache[lower] = canonical
-			return canonical, nil
+			add(canonical)
+			continue
 		}
-		// If input matches a shortname, return shortname as-is only for core resources
-		// (to ensure kubectl/oc compatibility). For CRDs, resolve to canonical form.
 		for _, s := range r.shorts {
 			if lower == s {
-				// Core resources: return shortname as-is (e.g., "svc" stays "svc")
-				// CRDs: resolve to canonical (e.g., "bgpp" -> "bgppeers.metallb.io")
 				if r.apigroup == "" || r.apigroup == "<none>" || r.apigroup == "core" {
-					resourceCanonicalCache[lower] = lower
-					return lower, nil
+					add(lower) // core: keep shortname
 				} else {
-					// CRD: resolve to canonical form
-					resourceCanonicalCache[lower] = canonical
-					return canonical, nil
+					add(canonical) // CRD: use canonical
 				}
+				break
 			}
 		}
 		if lower == r.kind {
-			resourceCanonicalCache[lower] = canonical
-			return canonical, nil
+			add(canonical)
 		}
 	}
-	// No match: leave unchanged
-	resourceCanonicalCache[lower] = lower
-	return lower, nil
+	if len(matches) == 0 {
+		resourceCanonicalCache[lower] = lower
+		return lower, nil
+	}
+	if len(matches) == 1 {
+		resourceCanonicalCache[lower] = matches[0]
+		return matches[0], nil
+	}
+	// Multiple API groups/resources match (e.g. same shortname in different groups): deterministic pick + warn
+	sort.Strings(matches)
+	chosen := matches[0]
+	resourceCanonicalCache[lower] = chosen
+	fmt.Fprintf(os.Stderr, "Warning: resource %q is ambiguous (%d matches: %s). Using %q. Specify full name (e.g. resource.group) to disambiguate.\n",
+		resource, len(matches), strings.Join(matches, ", "), chosen)
+	return chosen, nil
 }
 
 func toLowerSlice(ss []string) []string {

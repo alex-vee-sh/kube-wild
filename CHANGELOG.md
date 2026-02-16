@@ -1,8 +1,15 @@
-## Unreleased
-
-- (no changes yet)
-
 # Changelog
+
+## v1.0.11
+- Stern-like pattern matching: in glob mode, a bare pattern with no `*` or `?` is treated as prefix (e.g. `kubectl wild get pods x` matches all pods whose name starts with `x`).
+- Duration support for days: `--older-than` and `--younger-than` now accept `Nd` (e.g. `7d`, `1d`) in addition to `1h`, `15m`, etc.
+- Resource shortnames / multiple API groups: when a shortname matches more than one resource (e.g. different API groups), the plugin now collects all matches, sorts by canonical name, picks the first deterministically, and prints a warning to stderr so users can disambiguate with the full resource name.
+- Progress for large batches: when stderr is not a TTY and get/delete runs on ≥10 items (single-namespace or cluster-scoped), a progress line is printed (e.g. `Deleting 20/50 ...`) and updated per batch.
+- Invalid regex handling: include/exclude, namespace, label-key, annotation-key, and node regex patterns are validated with clear error messages instead of panicking.
+- Help and README: documented stern-style pattern and duration examples; first help example is stern-style.
+- Go 1.26; dependency `golang.org/x/term` for TTY detection.
+- Tests: `TestSternLikeGlobPrefix`, `TestParseDuration_Days`, `TestResolveCanonical_AmbiguousShortnameWarnsAndPicksFirst`, `TestRunCommand_InvalidRegexReturnsError`.
+- UX_IDEAS.md: list of UX improvement ideas and done items.
 
 ## v1.0.10
 - Performance optimizations (major improvements for large-scale workloads):

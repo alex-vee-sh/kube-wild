@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"golang.org/x/term"
 )
 
 
@@ -29,7 +31,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "Usage:\n")
 	fmt.Fprintf(os.Stderr, "  kubectl wild (get|delete|describe|top) [resource] [pattern] [flags...] [-- extra]\n\n")
 	fmt.Fprintf(os.Stderr, "Key flags:\n")
-	fmt.Fprintf(os.Stderr, "  Matching:\n")
+	fmt.Fprintf(os.Stderr, "  Matching (default: glob; bare pattern like 'x' matches names starting with 'x', stern-style):\n")
 	fmt.Fprintf(os.Stderr, "    --regex              Use regex matching for pattern\n")
 	fmt.Fprintf(os.Stderr, "    --contains           Use substring matching for pattern\n")
 	fmt.Fprintf(os.Stderr, "    --fuzzy              Use fuzzy matching (handles hashed pod names)\n")
@@ -84,8 +86,9 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "    --version/-v         Show version\n")
 	fmt.Fprintf(os.Stderr, "    --help/-h            Show this help\n\n")
 	fmt.Fprintf(os.Stderr, "Examples:\n")
-	fmt.Fprintf(os.Stderr, "  kubectl wild get pods 'api-*' -n default           # Glob match\n")
-	fmt.Fprintf(os.Stderr, "  kubectl wild get pods --regex '^(api|web)-' -A     # Regex across all ns\n")
+	fmt.Fprintf(os.Stderr, "  kubectl wild get pods x -n default                 # Stern-style: pods whose name starts with x\n")
+	fmt.Fprintf(os.Stderr, "  kubectl wild get pods 'api-*' -n default            # Glob match\n")
+	fmt.Fprintf(os.Stderr, "  kubectl wild get pods --regex '^(api|web)-' -A      # Regex across all ns\n")
 	fmt.Fprintf(os.Stderr, "  kubectl wild get svc -n 'prod-*'                   # Namespace wildcard\n")
 	fmt.Fprintf(os.Stderr, "  kubectl wild get pods -A --label 'app=web-*'       # Label filter\n")
 	fmt.Fprintf(os.Stderr, "  kubectl wild get pods -A --restarts '>0'           # Restarted pods\n")
@@ -218,23 +221,38 @@ func runCommand(runner Runner, opts CLIOptions) error {
 		}
 	}
 	// Build list of target names (either name or ns/name when -A)
-	// Pre-compile regexes for performance
+	// Pre-compile regexes for performance; validate user input instead of panicking
 	nsRegexes := make([]*regexp.Regexp, 0, len(opts.NsRegex))
 	for _, reStr := range opts.NsRegex {
-		nsRegexes = append(nsRegexes, regexp.MustCompile(reStr))
+		re, err := regexp.Compile(reStr)
+		if err != nil {
+			return fmt.Errorf("invalid namespace regex %q: %w", reStr, err)
+		}
+		nsRegexes = append(nsRegexes, re)
 	}
 	labelKeyRegexes := make([]*regexp.Regexp, 0, len(opts.LabelKeyRegex))
 	for _, reStr := range opts.LabelKeyRegex {
-		labelKeyRegexes = append(labelKeyRegexes, regexp.MustCompile(reStr))
+		re, err := regexp.Compile(reStr)
+		if err != nil {
+			return fmt.Errorf("invalid label-key regex %q: %w", reStr, err)
+		}
+		labelKeyRegexes = append(labelKeyRegexes, re)
 	}
 	annotationKeyRegexes := make([]*regexp.Regexp, 0, len(opts.AnnotationKeyRegex))
 	for _, reStr := range opts.AnnotationKeyRegex {
-		annotationKeyRegexes = append(annotationKeyRegexes, regexp.MustCompile(reStr))
+		re, err := regexp.Compile(reStr)
+		if err != nil {
+			return fmt.Errorf("invalid annotation-key regex %q: %w", reStr, err)
+		}
+		annotationKeyRegexes = append(annotationKeyRegexes, re)
 	}
-	// Pre-compile node regexes
 	nodeRegexes := make([]*regexp.Regexp, 0, len(opts.NodeRegex))
 	for _, reStr := range opts.NodeRegex {
-		nodeRegexes = append(nodeRegexes, regexp.MustCompile(reStr))
+		re, err := regexp.Compile(reStr)
+		if err != nil {
+			return fmt.Errorf("invalid node regex %q: %w", reStr, err)
+		}
+		nodeRegexes = append(nodeRegexes, re)
 	}
 	// Pre-compute node exact map for fast lookup (only if many nodes)
 	var nodeExactMap map[string]bool
@@ -250,19 +268,27 @@ func runCommand(runner Runner, opts CLIOptions) error {
 	if opts.Mode == MatchRegex {
 		includeRegexes = make([]*regexp.Regexp, 0, len(opts.Include))
 		for _, pattern := range opts.Include {
+			expr := pattern
 			if opts.IgnoreCase {
-				includeRegexes = append(includeRegexes, regexp.MustCompile("(?i)"+pattern))
-			} else {
-				includeRegexes = append(includeRegexes, regexp.MustCompile(pattern))
+				expr = "(?i)" + pattern
 			}
+			re, err := regexp.Compile(expr)
+			if err != nil {
+				return fmt.Errorf("invalid include regex %q: %w", pattern, err)
+			}
+			includeRegexes = append(includeRegexes, re)
 		}
 		excludeRegexes = make([]*regexp.Regexp, 0, len(opts.Exclude))
 		for _, pattern := range opts.Exclude {
+			expr := pattern
 			if opts.IgnoreCase {
-				excludeRegexes = append(excludeRegexes, regexp.MustCompile("(?i)"+pattern))
-			} else {
-				excludeRegexes = append(excludeRegexes, regexp.MustCompile(pattern))
+				expr = "(?i)" + pattern
 			}
+			re, err := regexp.Compile(expr)
+			if err != nil {
+				return fmt.Errorf("invalid exclude regex %q: %w", pattern, err)
+			}
+			excludeRegexes = append(excludeRegexes, re)
 		}
 	}
 	// Pre-compile label/annotation regex filters
@@ -270,14 +296,22 @@ func runCommand(runner Runner, opts CLIOptions) error {
 	for i, lf := range opts.LabelFilters {
 		labelFilters[i] = lf
 		if lf.Mode == LabelRegex {
-			labelFilters[i].CompiledRegex = regexp.MustCompile(lf.Pattern)
+			re, err := regexp.Compile(lf.Pattern)
+			if err != nil {
+				return fmt.Errorf("invalid label regex for key %q (pattern %q): %w", lf.Key, lf.Pattern, err)
+			}
+			labelFilters[i].CompiledRegex = re
 		}
 	}
 	annotationFilters := make([]LabelFilter, len(opts.AnnotationFilters))
 	for i, af := range opts.AnnotationFilters {
 		annotationFilters[i] = af
 		if af.Mode == LabelRegex {
-			annotationFilters[i].CompiledRegex = regexp.MustCompile(af.Pattern)
+			re, err := regexp.Compile(af.Pattern)
+			if err != nil {
+				return fmt.Errorf("invalid annotation regex for key %q (pattern %q): %w", af.Key, af.Pattern, err)
+			}
+			annotationFilters[i].CompiledRegex = re
 		}
 	}
 	// Pre-compute duplicate detection for label filters (avoid allocation in hot path)
@@ -844,7 +878,14 @@ func runTopVerb(runner Runner, opts CLIOptions, matched []matchedRef) error {
 	return runner.RunKubectl(args)
 }
 
+const progressThreshold = 10 // show progress when not TTY and at least this many items
+
+func isStderrTTY() bool {
+	return term.IsTerminal(int(os.Stderr.Fd()))
+}
+
 func runVerbPerScope(runner Runner, verb string, opts CLIOptions, matched []matchedRef) error {
+	showProgress := !isStderrTTY() && len(matched) >= progressThreshold && (verb == "get" || verb == "delete")
 	if !opts.AllNamespaces {
 		// Build targets as names only, ensure -n <ns> propagated
 		finalFlags := opts.FinalFlags
@@ -855,7 +896,7 @@ func runVerbPerScope(runner Runner, verb string, opts CLIOptions, matched []matc
 		for _, m := range matched {
 			targets = append(targets, m.name)
 		}
-		return runBatched(runner, verb, opts.Resource, targets, finalFlags, opts.ExtraFinal, opts.BatchSize, false)
+		return runBatched(runner, verb, opts.Resource, targets, finalFlags, opts.ExtraFinal, opts.BatchSize, false, showProgress)
 	}
 	// All-namespaces
 	finalFlags := stripAllNamespacesFlag(stripNamespaceFlag(opts.FinalFlags))
@@ -869,7 +910,7 @@ func runVerbPerScope(runner Runner, verb string, opts CLIOptions, matched []matc
 		for _, m := range matched {
 			names = append(names, m.name)
 		}
-		return runBatched(runner, verb, opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false)
+		return runBatched(runner, verb, opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false, showProgress)
 	}
 	nsToNames := map[string][]string{}
 	for _, m := range matched {
@@ -878,7 +919,7 @@ func runVerbPerScope(runner Runner, verb string, opts CLIOptions, matched []matc
 	headerPrinted := false
 	for ns, names := range nsToNames {
 		flagsForNs := append([]string{"-n", ns}, finalFlags...)
-		if err := runBatched(runner, verb, opts.Resource, names, flagsForNs, opts.ExtraFinal, opts.BatchSize, headerPrinted); err != nil {
+		if err := runBatched(runner, verb, opts.Resource, names, flagsForNs, opts.ExtraFinal, opts.BatchSize, headerPrinted, false); err != nil {
 			return err
 		}
 		if verb == "get" {
@@ -888,20 +929,24 @@ func runVerbPerScope(runner Runner, verb string, opts CLIOptions, matched []matc
 	return nil
 }
 
-func runBatched(runner Runner, verb string, resource string, targets []string, finalFlags []string, extra []string, batchSize int, suppressFirstHeader bool) error {
-	// Avoid infinite loops when batchSize is unset/zero or negative
+func runBatched(runner Runner, verb string, resource string, targets []string, finalFlags []string, extra []string, batchSize int, suppressFirstHeader bool, showProgress bool) error {
+	total := len(targets)
 	if batchSize <= 0 {
-		batchSize = len(targets)
+		batchSize = total
 		if batchSize == 0 {
 			return nil
 		}
 	}
-	for i := 0; i < len(targets); i += batchSize {
+	verbLabel := strings.ToUpper(verb[:1]) + verb[1:]
+	for i := 0; i < total; i += batchSize {
 		j := i + batchSize
-		if j > len(targets) {
-			j = len(targets)
+		if j > total {
+			j = total
 		}
 		batch := targets[i:j]
+		if showProgress {
+			fmt.Fprintf(os.Stderr, "\r%s %d/%d ...   ", verbLabel, j, total)
+		}
 		// Special-case logs: kubectl logs expects a single pod per invocation
 		if verb == "logs" {
 			for _, name := range batch {
@@ -909,6 +954,9 @@ func runBatched(runner Runner, verb string, resource string, targets []string, f
 				args = append(args, finalFlags...)
 				args = append(args, extra...)
 				if err := runner.RunKubectl(args); err != nil {
+					if showProgress {
+						fmt.Fprintln(os.Stderr)
+					}
 					return err
 				}
 			}
@@ -916,7 +964,6 @@ func runBatched(runner Runner, verb string, resource string, targets []string, f
 		}
 		args := []string{verb, resource}
 		args = append(args, batch...)
-		// For 'get' only, suppress headers on subsequent batches so output looks like one table
 		batchFlags := finalFlags
 		if verb == "get" && (i > 0 || suppressFirstHeader) {
 			batchFlags = append(batchFlags, "--no-headers=true")
@@ -924,8 +971,14 @@ func runBatched(runner Runner, verb string, resource string, targets []string, f
 		args = append(args, batchFlags...)
 		args = append(args, extra...)
 		if err := runner.RunKubectl(args); err != nil {
+			if showProgress {
+				fmt.Fprintln(os.Stderr)
+			}
 			return err
 		}
+	}
+	if showProgress {
+		fmt.Fprintln(os.Stderr)
 	}
 	return nil
 }
@@ -949,7 +1002,8 @@ func runGetAcrossNamespaces(runner Runner, opts CLIOptions, matched []matchedRef
 		for _, m := range matched {
 			names = append(names, m.name)
 		}
-		return runBatched(runner, "get", opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false)
+		showProgress := !isStderrTTY() && len(matched) >= progressThreshold
+		return runBatched(runner, "get", opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false, showProgress)
 	}
 	// Use filtered List approach to let kubectl render a single table with NAMESPACE
 	finalFlags := stripAllNamespacesFlag(stripNamespaceFlag(opts.FinalFlags))
@@ -1129,5 +1183,5 @@ func previewAsTable(runner Runner, opts CLIOptions, matched []matchedRef) error 
 	for _, m := range matched {
 		names = append(names, m.name)
 	}
-	return runBatched(runner, "get", opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false)
+	return runBatched(runner, "get", opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false, false)
 }
