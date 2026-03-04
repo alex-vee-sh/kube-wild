@@ -49,8 +49,9 @@ type CLIOptions struct {
 	OlderThan        time.Duration
 	YoungerThan      time.Duration
 	PodStatuses      []string
-	Unhealthy bool
-	Debug     bool
+	Unhealthy   bool
+	Debug       bool
+	FailIfEmpty bool
 
 	// Label filtering and grouping
 	LabelFilters   []LabelFilter
@@ -316,6 +317,9 @@ func parseArgs(argv []string) (CLIOptions, error) {
 			continue
 		case "--unhealthy", "-unhealthy":
 			opts.Unhealthy = true
+			continue
+		case "--fail-if-empty":
+			opts.FailIfEmpty = true
 			continue
 		case "--label":
 			if i+1 >= len(flags) {

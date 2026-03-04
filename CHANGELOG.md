@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- UX: `--fail-if-empty` flag — exit 1 when no resources matched (for scripting and pipelines)
+- UX: zero-match hint — show a tip when nothing matched ("Tip: use a prefix like 'name*' or --contains/--regex")
+- UX: delete confirm prompt now includes count and resource name ("Delete 12 pods? [y/N]")
+
 ## v1.0.11
 - Stern-like pattern matching: in glob mode, a bare pattern with no `*` or `?` is treated as prefix (e.g. `kubectl wild get pods x` matches all pods whose name starts with `x`).
 - Duration support for days: `--older-than` and `--younger-than` now accept `Nd` (e.g. `7d`, `1d`) in addition to `1h`, `15m`, etc.

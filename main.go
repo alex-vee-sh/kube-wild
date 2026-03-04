@@ -19,6 +19,10 @@ type matchedRef struct {
 	labels   map[string]string
 }
 
+// errNoMatch is a sentinel returned when --fail-if-empty is set and nothing matched.
+// main() detects it and exits 1 without printing an additional message.
+var errNoMatch = fmt.Errorf("")
+
 // These are intended to be overridden at build time via -ldflags, e.g.:
 // -ldflags "-X main.version=v1.0.1 -X main.commit=abc123 -X main.date=2025-11-01"
 var (
@@ -82,6 +86,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "    --no-color           Disable colored output\n\n")
 	fmt.Fprintf(os.Stderr, "  Other:\n")
 	fmt.Fprintf(os.Stderr, "    --batch-size N       Batch size for kubectl calls (default: 200)\n")
+	fmt.Fprintf(os.Stderr, "    --fail-if-empty      Exit 1 if no resources matched (for scripting)\n")
 	fmt.Fprintf(os.Stderr, "    --debug              Show debug output\n")
 	fmt.Fprintf(os.Stderr, "    --version/-v         Show version\n")
 	fmt.Fprintf(os.Stderr, "    --help/-h            Show this help\n\n")
@@ -133,7 +138,9 @@ func main() {
 
 	runner := ExecRunner{}
 	if err := runCommand(runner, opts); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if err != errNoMatch {
+			fmt.Fprintln(os.Stderr, err)
+		}
 		os.Exit(1)
 	}
 }
@@ -563,6 +570,10 @@ func runCommand(runner Runner, opts CLIOptions) error {
 	}
 	if len(matched) == 0 {
 		fmt.Fprintf(os.Stderr, "No %s matched given criteria.\n", opts.Resource)
+		fmt.Fprintf(os.Stderr, "Tip: use a prefix like 'name*' or --contains/--regex for other match modes.\n")
+		if opts.FailIfEmpty {
+			return errNoMatch
+		}
 		return nil
 	}
 
@@ -601,7 +612,7 @@ func runCommand(runner Runner, opts CLIOptions) error {
 			} else {
 				previewAsList(opts, matched)
 			}
-			confirmed, err := promptYesNo("Proceed? [y/N]: ")
+			confirmed, err := promptYesNo(fmt.Sprintf("Delete %d %s? [y/N]: ", len(matched), opts.Resource))
 			if err != nil {
 				return err
 			}

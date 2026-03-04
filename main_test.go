@@ -2060,3 +2060,45 @@ func TestAllCLIFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestFailIfEmpty_ExitsOneOnNoMatch(t *testing.T) {
+	fr := &fakeRunner{outputs: map[string]string{}}
+	fr.outputs["get pods -o json -n default"] = discoveryJSON("api-1", "web-1")
+	opts := CLIOptions{
+		Verb: VerbGet, Resource: "pods",
+		Include: []string{"xyz*"}, Mode: MatchGlob,
+		Namespace: "default", DiscoveryFlags: []string{"-n", "default"},
+		FailIfEmpty: true,
+	}
+	err := runCommand(fr, opts)
+	if err == nil {
+		t.Fatal("expected error when --fail-if-empty and nothing matched, got nil")
+	}
+	if err != errNoMatch {
+		t.Fatalf("expected errNoMatch sentinel, got: %v", err)
+	}
+}
+
+func TestFailIfEmpty_SucceedsOnMatch(t *testing.T) {
+	fr := &fakeRunner{outputs: map[string]string{}}
+	fr.outputs["get pods -o json -n default"] = discoveryJSON("api-1", "web-1")
+	opts := CLIOptions{
+		Verb: VerbGet, Resource: "pods",
+		Include: []string{"api-*"}, Mode: MatchGlob,
+		Namespace: "default", DiscoveryFlags: []string{"-n", "default"},
+		FailIfEmpty: true,
+	}
+	if err := runCommand(fr, opts); err != nil {
+		t.Fatalf("expected no error when matches found with --fail-if-empty, got: %v", err)
+	}
+}
+
+func TestParseArgs_FailIfEmpty(t *testing.T) {
+	opts, err := parseArgs([]string{"get", "pods", "--fail-if-empty"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opts.FailIfEmpty {
+		t.Fatal("expected FailIfEmpty=true")
+	}
+}

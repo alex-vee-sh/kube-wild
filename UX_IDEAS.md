@@ -14,16 +14,16 @@ Quick reference for possible UX improvements. Not all are planned; pick by impac
 
 ## High impact / low effort
 
-- **Exit code when zero matches**: Today `No pods matched...` still exits 0. Option: exit 1 when nothing matched (or a flag like `--fail-if-empty`) so scripts can branch. Risk: might break existing scripts that rely on exit 0.
-- **Zero-match hint**: When 0 matches, add a one-line tip, e.g. “Tip: use a prefix like 'name*' or --regex for other modes.”
+- ~~**Exit code when zero matches**~~: Done — `--fail-if-empty` flag exits 1 when nothing matched.
+- ~~**Zero-match hint**~~: Done — tip shown when 0 matches: “Tip: use a prefix like 'name*' or --contains/--regex for other match modes.”
 - **Invalid duration error**: Already improved by wrapping with `%w`; ensure message suggests “e.g. 15m, 2h, 7d”.
 
 ---
 
 ## Medium impact
 
-- **Confirm prompt**: Current “Proceed? [y/N]” is clear. Optional: accept Enter as explicit “No” and document it.
-- **Delete preview**: Already list vs table. Optional: show count in prompt, e.g. “About to delete 12 pods. Proceed? [y/N]”.
+- **Confirm prompt**: Current “Delete N resource? [y/N]” includes count. Optional: accept Enter as explicit “No” and document it.
+- ~~**Delete preview**~~: Done — prompt now shows count and resource (“Delete 12 pods? [y/N]”).
 - ~~**Resource shortnames**~~: Done — ambiguous shortnames warn and we pick first (sorted by canonical name).
 
 ---

@@ -1,5 +1,67 @@
 # Krew PR History and Templates
 
+## v1.0.11 (kubectl-wild)
+
+- Summary:
+  - Stern-like prefix matching: bare pattern (no `*`/`?`) treated as prefix
+  - Duration days: `--older-than`/`--younger-than` now accept `Nd` (e.g. `7d`)
+  - Ambiguous shortname handling: warns on stderr, picks first deterministically
+  - Progress output for large batches (≥10 items when stderr is not a TTY)
+  - Invalid regex validation with clear error messages instead of panics
+  - Go 1.26; `golang.org/x/term` for TTY detection
+
+- PR body template:
+
+```
+Title: Update plugin: wild (v1.0.11)
+
+This updates `wild` – a kubectl plugin for wildcard-friendly operations (get/describe/delete/top).
+
+Highlights:
+- Glob, regex, contains, prefix, and fuzzy matching (handles hashed names)
+- Stern-like pattern: bare name (no wildcards) is treated as prefix — `kubectl wild get pods myapp` matches all pods starting with `myapp`
+- Namespace filters: --ns/--ns-prefix/--ns-regex, wildcard `-n "prod-*"`, and equals form `-n=prod-*`
+- Labels: value globs/prefix/contains/regex; key presence via --label-key-regex
+- Annotations: value globs/prefix/contains/regex; key presence via --annotation-key-regex
+- Group-by label: --group-by-label <key> (adds -L column), optional --colorize-labels summary
+- Nodes: --node/--node-prefix/--node-regex
+- Pod health: --restarts (>N, >=N, <N, <=N, =N), --containers-not-ready
+- Reasons: --reason OOMKilled|CrashLoopBackOff (optionally --container-name <name>)
+- Resource usage: `top` verb for pods/nodes (CPU/memory metrics)
+- Safe deletes: bright red previews, --dry-run/--server-dry-run, --confirm-threshold, -y
+- Native output: single kubectl table with NAMESPACE column for -A
+- Dynamic CRD canonicalization and cluster-scope handling
+- OpenShift support via WILD_KUBECTL=oc (including `oc adm top` for top verb)
+- Progress output for large batches and invalid regex validation
+
+Changelog v1.0.11:
+- UX: stern-like pattern matching — bare pattern without `*`/`?` in glob mode is treated as prefix (e.g. `get pods x` matches all pods starting with `x`)
+- UX: duration days support — `--older-than`/`--younger-than` now accept `Nd` (e.g. `7d`, `1d`) in addition to `1h`, `15m`
+- UX: ambiguous shortname handling — when a shortname matches multiple API groups, collects all matches, sorts by canonical name, picks first deterministically, and warns on stderr
+- UX: progress for large batches — when stderr is not a TTY and get/delete runs on ≥10 items (single-namespace or cluster-scoped), prints progress line (e.g. `Deleting 20/50 ...`)
+- Safety: invalid regex patterns now produce clear error messages instead of panicking (include/exclude, namespace, label-key, annotation-key, node)
+- Docs: help examples updated — first example is now stern-style; duration examples documented
+- Go 1.26; added `golang.org/x/term` dependency for TTY detection
+- Tests: TestSternLikeGlobPrefix, TestParseDuration_Days, TestResolveCanonical_AmbiguousShortnameWarnsAndPicksFirst, TestRunCommand_InvalidRegexReturnsError
+- UX_IDEAS.md: added list of UX improvement ideas with done/pending tracking
+
+Manifest:
+- `krew/wild.yaml` generated via CI with SHA256 for darwin/linux/windows (amd64/arm64)
+- URIs point to GitHub release assets for v1.0.11
+
+Checklist:
+- [x] `kubectl krew` validate (locally)
+- [x] SHA256s computed
+- [x] Tested on macOS and Linux
+- [x] Tested with OpenShift (oc adm top)
+- [x] Stern-like prefix matching verified
+- [x] Duration days verified
+```
+
+---
+
+Note: When opening the PR, attach the `krew/wild.yaml` from the v1.0.11 release workflow output.
+
 ## v1.0.10 (kubectl-wild)
 
 - Summary:
