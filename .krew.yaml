@@ -1,9 +1,10 @@
+# Template for krew-release-bot, which fills in the version, URLs and checksums
+# and opens the krew-index pull request (see .github/workflows/release.yml).
 apiVersion: krew.googlecontainertools.github.com/v1alpha2
 kind: Plugin
 metadata:
   name: wild
 spec:
-  # krew-release-bot will substitute the tag name here
   version: {{ .TagName }}
   homepage: https://github.com/alex-vee-sh/kube-wild
   shortDescription: "Use wildcard patterns for kubectl get/describe/delete"
@@ -15,8 +16,7 @@ spec:
       matchLabels:
         os: darwin
         arch: amd64
-    uri: https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_darwin_amd64.tar.gz
-    sha256: __SHA_DARWIN_AMD64__
+    {{ addURIAndSha "https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_darwin_amd64.tar.gz" .TagName }}
     bin: kubectl-wild
     files:
     - from: "kubectl-wild"
@@ -27,9 +27,8 @@ spec:
       matchLabels:
         os: darwin
         arch: arm64
-    uri: https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_darwin_arm64.tar.gz
+    {{ addURIAndSha "https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_darwin_arm64.tar.gz" .TagName }}
     bin: kubectl-wild
-    sha256: __SHA_DARWIN_ARM64__
     files:
     - from: "kubectl-wild"
       to: "kubectl-wild"
@@ -39,9 +38,8 @@ spec:
       matchLabels:
         os: linux
         arch: amd64
-    uri: https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_linux_amd64.tar.gz
+    {{ addURIAndSha "https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_linux_amd64.tar.gz" .TagName }}
     bin: kubectl-wild
-    sha256: __SHA_LINUX_AMD64__
     files:
     - from: "kubectl-wild"
       to: "kubectl-wild"
@@ -51,11 +49,32 @@ spec:
       matchLabels:
         os: linux
         arch: arm64
-    uri: https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_linux_arm64.tar.gz
-    sha256: __SHA_LINUX_ARM64__
+    {{ addURIAndSha "https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_linux_arm64.tar.gz" .TagName }}
     bin: kubectl-wild
     files:
     - from: "kubectl-wild"
       to: "kubectl-wild"
+    - from: "LICENSE"
+      to: "LICENSE"
+  - selector:
+      matchLabels:
+        os: windows
+        arch: amd64
+    {{ addURIAndSha "https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_windows_amd64.tar.gz" .TagName }}
+    bin: kubectl-wild.exe
+    files:
+    - from: "kubectl-wild.exe"
+      to: "kubectl-wild.exe"
+    - from: "LICENSE"
+      to: "LICENSE"
+  - selector:
+      matchLabels:
+        os: windows
+        arch: arm64
+    {{ addURIAndSha "https://github.com/alex-vee-sh/kube-wild/releases/download/{{ .TagName }}/kubectl-wild_windows_arm64.tar.gz" .TagName }}
+    bin: kubectl-wild.exe
+    files:
+    - from: "kubectl-wild.exe"
+      to: "kubectl-wild.exe"
     - from: "LICENSE"
       to: "LICENSE"
