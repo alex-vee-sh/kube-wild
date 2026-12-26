@@ -1,6 +1,6 @@
 //go:build e2e
 
-package main
+package wild
 
 import (
 	"os"
@@ -12,7 +12,7 @@ import (
 
 // The end-to-end test runs the built plugin with a real kubectl on the current cluster:
 //
-//	go test -tags e2e -run E2E .
+//	go test -tags e2e -run E2E ./internal/wild
 //
 // It creates the namespaces wild-e2e-a and wild-e2e-b, and deletes them at the end.
 
@@ -29,7 +29,7 @@ func kubectl(t *testing.T, stdin string, args ...string) string {
 
 func TestE2E(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "kubectl-wild")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/kubectl-wild").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	t.Cleanup(func() {

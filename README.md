@@ -20,7 +20,7 @@ Prereqs:
 export PATH="${KREW_ROOT:-$HOME/.krew}/bin:$PATH"
 ```
 
-Install the plugin (once it’s published to the index):
+Install the plugin:
 
 ```bash
 kubectl krew install wild
@@ -30,13 +30,19 @@ kubectl wild --help
 Install (local/dev)
 -------------------
 
-Build:
+With Go, install the latest release into `$(go env GOPATH)/bin`:
 
 ```bash
-GO111MODULE=on go build -o ./kubectl-wild .
+go install github.com/alex-vee-sh/kube-wild/cmd/kubectl-wild@latest
 ```
 
-Put the binary on your PATH (so `kubectl` discovers `kubectl-wild` as `kubectl wild`):
+Or build from a checkout:
+
+```bash
+make build
+```
+
+and put the binary on your PATH (so `kubectl` discovers `kubectl-wild` as `kubectl wild`):
 
 ```bash
 mv ./kubectl-wild /usr/local/bin/
