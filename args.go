@@ -49,9 +49,9 @@ type CLIOptions struct {
 	OlderThan        time.Duration
 	YoungerThan      time.Duration
 	PodStatuses      []string
-	Unhealthy   bool
-	Debug       bool
-	FailIfEmpty bool
+	Unhealthy        bool
+	Debug            bool
+	FailIfEmpty      bool
 
 	// Label filtering and grouping
 	LabelFilters   []LabelFilter

@@ -13,7 +13,6 @@ import (
 	"golang.org/x/term"
 )
 
-
 type matchedRef struct {
 	ns, name string
 	labels   map[string]string
