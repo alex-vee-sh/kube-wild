@@ -199,21 +199,24 @@ Disclaimer
 
 Use at your own risk. This tool expands patterns and then shells out to `kubectl` to perform actions. Always review the matched resource list before destructive operations. The `delete` verb will prompt for confirmation by default; use `--dry-run` to preview and `-y/--yes` to skip the prompt when you’re certain.
 
-Krew packaging (template)
--------------------------
+Releasing to Krew
+-----------------
 
-A manifest template is provided at `krew/wild.yaml`. To publish:
-
-1. Fork this repo to GitHub and set proper module path in `go.mod`.
-2. Build release archives per-platform named like `kubectl-wild_{os}_{arch}.tar.gz` containing a single `kubectl-wild` binary.
-3. Update `krew/wild.yaml` `version`, `sha256`, and `uri` entries for each platform.
-4. Test install locally:
+Push a version tag:
 
 ```bash
-kubectl krew install --manifest=./krew/wild.yaml --archive=./dist/kubectl-wild_darwin_amd64.tar.gz
+git tag v1.2.3
+git push origin v1.2.3
 ```
 
-5. Submit to the krew-index following their guidelines.
+The release workflow builds the archives and publishes the GitHub release. [krew-release-bot](https://github.com/rajatjindal/krew-release-bot) then opens the version update pull request in [krew-index](https://github.com/kubernetes-sigs/krew-index). Tags with a hyphen, such as `v1.2.3-rc.1`, are not sent to Krew.
+
+The bot builds the Krew manifest from `.krew.yaml`. Change the plugin's description or platforms there. To check the template against an existing release:
+
+```bash
+docker run --rm -v "$PWD/.krew.yaml:/tmp/template-file.yaml" ghcr.io/rajatjindal/krew-release-bot:v0.0.50 \
+  krew-release-bot template --tag v1.0.12 --template-file /tmp/template-file.yaml
+```
 
 License
 -------
