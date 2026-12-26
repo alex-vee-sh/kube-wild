@@ -50,9 +50,10 @@ func TestE2E(t *testing.T) {
 
 	context := strings.TrimSpace(kubectl(t, "", "config", "current-context"))
 	const all = "api-1 api-canary-1 web-1"
+	const known = all + " wild-e2e-a wild-e2e-b"
 	tests := []struct {
 		args string
-		want string // expected pod names, in order
+		want string // expected names, in order
 		fail bool
 	}{
 		{args: "get po -n wild-e2e-a -o name", want: all},
@@ -62,11 +63,12 @@ func TestE2E(t *testing.T) {
 		{args: "get po -n wild-e2e-a --pod-status Running -o name", want: ""},
 		{args: "get po -n wild-e2e-a --regex --unhealthy -o name", want: all},
 		{args: "get pods -A --regex wild-e2e -o name", want: ""},
-		{args: "get pods -A --regex ^api- --exclude ^api-canary --ns wild-e2e-b --no-headers", want: "api-1"},
+		{args: "get pods -A --regex ^api- --exclude ^api-canary --ns wild-e2e-b --no-headers", want: "wild-e2e-b api-1"},
 		{args: "get pods -A wild-e2e-b/web-* -o name", want: "web-1"},
+		{args: "get ns wild-e2e -A -o name", want: "wild-e2e-a wild-e2e-b"},
 		{args: "delete deploy -n wild-e2e-a --unhealthy -y", fail: true},
 		{args: "delete pods web -n wild-e2e-a --all -y", fail: true},
-		{args: "delete po api-canary -n wild-e2e-a -y --force --grace-period 0", want: "api-canary-1"},
+		{args: "delete po api-canary -n wild-e2e-a -y --force --grace-period 0", want: "api-canary-1 wild-e2e-a"},
 		{args: "get pods -n wild-e2e-a -o name", want: "api-1 web-1"},
 	}
 	for _, tt := range tests {
@@ -79,13 +81,13 @@ func TestE2E(t *testing.T) {
 			}
 			var got []string
 			for _, field := range strings.Fields(string(out)) {
-				name := strings.Trim(strings.TrimPrefix(field, "pod/"), `"`)
-				if strings.Contains(" "+all+" ", " "+name+" ") {
+				name := strings.Trim(field[strings.Index(field, "/")+1:], `"`)
+				if strings.Contains(" "+known+" ", " "+name+" ") {
 					got = append(got, name)
 				}
 			}
 			if strings.Join(got, " ") != tt.want {
-				t.Errorf("pods = %v, want %q\n%s", got, tt.want, out)
+				t.Errorf("names = %v, want %q\n%s", got, tt.want, out)
 			}
 		})
 	}

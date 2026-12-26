@@ -11,20 +11,37 @@ import (
 	"time"
 )
 
+// fakeRunner returns canned output and records the calls. A call on a manifest file is
+// recorded with the object names in place of the file name: get -f NAME... FLAGS...
 type fakeRunner struct {
 	outputs map[string]string
 	errs    map[string]error
 	calls   [][]string
+	targets []string // namespace/name of the objects in manifest files
 }
 
 func (f *fakeRunner) key(args []string) string { return strings.Join(args, " ") }
 
 func (f *fakeRunner) RunKubectl(args []string) error {
-	f.calls = append(f.calls, append([]string{}, args...))
-	if err, ok := f.errs[f.key(args)]; ok {
-		return err
+	call := append([]string{}, args...)
+	if i := indexOf(args, "-f"); i >= 0 {
+		data, err := os.ReadFile(args[i+1])
+		if err != nil {
+			return err
+		}
+		refs, err := parseK8sListStreaming(data)
+		if err != nil {
+			return err
+		}
+		call = append([]string{}, args[:i+1]...)
+		for _, r := range refs {
+			call = append(call, r.Name)
+			f.targets = append(f.targets, r.Namespace+"/"+r.Name)
+		}
+		call = append(call, args[i+2:]...)
 	}
-	return nil
+	f.calls = append(f.calls, call)
+	return f.errs[f.key(args)]
 }
 
 func (f *fakeRunner) CaptureKubectl(args []string) ([]byte, []byte, error) {
@@ -32,10 +49,12 @@ func (f *fakeRunner) CaptureKubectl(args []string) ([]byte, []byte, error) {
 	if err, ok := f.errs[f.key(args)]; ok {
 		return nil, []byte(err.Error()), err
 	}
-	if out, ok := f.outputs[f.key(args)]; ok {
-		return []byte(out), nil, nil
-	}
-	return nil, nil, nil
+	return []byte(withKind(f.outputs[f.key(args)])), nil, nil
+}
+
+// withKind adds the type fields that kubectl always reports to abbreviated test objects.
+func withKind(list string) string {
+	return strings.ReplaceAll(list, `{"metadata"`, `{"apiVersion":"v1","kind":"Pod","metadata"`)
 }
 
 func discoveryJSON(names ...string) string {
@@ -109,7 +128,7 @@ func TestParseArgs_Defaults(t *testing.T) {
 
 func TestParseArgs_NormalizeResource_DoesNotTreatResourceAsPattern(t *testing.T) {
 	// When resource token is a shortcut (po), the next non-flag token is pattern, not the resource itself
-	// Resource is passed through as-is; resolveCanonicalResource handles normalization dynamically
+	// Resource is passed through as-is; kubectl resolves it
 	opts, err := parseArgs([]string{"get", "po", "-A", "--pod-status", "Running"})
 	if err != nil {
 		t.Fatal(err)
@@ -126,8 +145,6 @@ func TestRunCommand_WithShortcutResourceAndStatus(t *testing.T) {
 	// Ensure discovery works when resource provided as 'po'
 	// Now "po" stays as "po" (not resolved to "pods") for kubectl/oc compatibility
 	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	fr.outputs["api-resources --verbs=list"] = "NAME                              SHORTNAMES   APIGROUP        NAMESPACED   KIND         VERBS\npods                              po           core           true         Pod          [list get]\n"
-	fr.outputs["api-resources -o name --verbs=list"] = "pods\n"
 	now := time.Now().UTC().Format(time.RFC3339)
 	json := fmt.Sprintf("{\"items\":[{\"metadata\":{\"name\":\"openapi\",\"namespace\":\"ns\",\"creationTimestamp\":\"%s\"},\"status\":{\"phase\":\"Running\"}},{\"metadata\":{\"name\":\"other\",\"namespace\":\"ns\",\"creationTimestamp\":\"%s\"},\"status\":{\"phase\":\"Pending\"}}]}", now, now)
 	// Mock both "po" and "pods" since "po" now stays as-is
@@ -194,7 +211,7 @@ func TestFuzzyMatching_SelectsCloseNames(t *testing.T) {
 	}
 	onlyNginx := false
 	for _, c := range fr.calls {
-		if len(c) >= 2 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 2 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " nginx ") && !strings.Contains(joined, " api ") {
 				onlyNginx = true
@@ -218,7 +235,7 @@ func TestFuzzyMatching_DoesNotOvermatchInnerSubstring(t *testing.T) {
 	// Ensure only nginx appears in final get args
 	onlyNginx := false
 	for _, c := range fr.calls {
-		if len(c) >= 2 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 2 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " nginx ") && !strings.Contains(joined, " pending-forever ") {
 				onlyNginx = true
@@ -242,7 +259,7 @@ func TestFuzzyMatching_HashedPodName(t *testing.T) {
 	matchedAPI := false
 	matchedWeb := false
 	for _, c := range fr.calls {
-		if len(c) >= 2 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 2 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " api-1-abcdef ") {
 				matchedAPI = true
@@ -269,7 +286,7 @@ func TestAgeFilters_OlderThan(t *testing.T) {
 	}
 	onlyOld := false
 	for _, c := range fr.calls {
-		if len(c) >= 2 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 2 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " old ") && !strings.Contains(joined, " young ") {
 				onlyOld = true
@@ -293,7 +310,7 @@ func TestPodStatusFilter_CrashLoopOnly(t *testing.T) {
 	}
 	onlyBad := false
 	for _, c := range fr.calls {
-		if len(c) >= 2 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 2 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " bad ") && !strings.Contains(joined, " ok ") {
 				onlyBad = true
@@ -317,7 +334,7 @@ func TestPodStatusFilter_PhaseRunning(t *testing.T) {
 	}
 	onlyP1 := false
 	for _, c := range fr.calls {
-		if len(c) >= 2 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 2 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " p1 ") && !strings.Contains(joined, " p2 ") {
 				onlyP1 = true
@@ -350,7 +367,7 @@ func TestPodStatusFilter_Unhealthy(t *testing.T) {
 	hasRun := false
 	hasDone := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " pend ") {
 				hasPend = true
@@ -383,7 +400,7 @@ func TestPodStatusFilter_RunningExcludesCrashLoop(t *testing.T) {
 	}
 	// Expect no get call for p1
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " p1 ") {
 				t.Fatalf("running filter should exclude CrashLoopBackOff pod; calls=%v", fr.calls)
@@ -439,22 +456,19 @@ func TestMatcher_Glob_IncludeExclude(t *testing.T) {
 	}
 }
 
-func TestRunCommand_Get_Batching(t *testing.T) {
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	fr.outputs["get pods -o json"] = discoveryJSON("a1", "a2", "a3", "b1")
-	opts := CLIOptions{Verb: VerbGet, Resource: "pods", Include: []string{"a*"}, Mode: MatchGlob, BatchSize: 2}
-	if err := runCommand(fr, opts); err != nil {
-		t.Fatal(err)
-	}
-	// Expect two get batches
-	var got [][]string
-	for _, c := range fr.calls {
-		if len(c) >= 2 && c[0] == "get" && c[1] == "pods" && len(c) > 2 && c[2] != "-o" {
-			got = append(got, c)
+func TestRunCommand_Batching(t *testing.T) {
+	for verb, want := range map[Verb]int{VerbGet: 1, VerbDescribe: 2, VerbDelete: 2} {
+		fr := &fakeRunner{outputs: map[string]string{"get pods -o json": discoveryJSON("a1", "a2", "a3", "b1")}}
+		opts := CLIOptions{Verb: verb, Resource: "pods", Include: []string{"a*"}, Mode: MatchGlob, BatchSize: 2, Yes: true}
+		if err := runCommand(fr, opts); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if len(got) != 2 {
-		t.Fatalf("expected 2 get batches, got %d: %v", len(got), got)
+		if got := len(fr.calls) - 1; got != want {
+			t.Errorf("%s: %d final calls, want %d: %v", verb, got, want, fr.calls)
+		}
+		if got := strings.Join(fr.targets, " "); got != "/a1 /a2 /a3" {
+			t.Errorf("%s: targets = %s", verb, got)
+		}
 	}
 }
 
@@ -510,23 +524,30 @@ func TestRunCommand_InvalidRegexReturnsError(t *testing.T) {
 	}
 }
 
-func TestNamespaceForwarding_FinalCalls(t *testing.T) {
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	fr.outputs["get pods -o json -n default"] = discoveryJSON("a1")
-	opts := CLIOptions{Verb: VerbGet, Resource: "pods", Include: []string{"a*"}, Mode: MatchGlob, Namespace: "default"}
-	// discovery flags must include -n default to hit our fake output
-	opts.DiscoveryFlags = []string{"-n", "default"}
-	if err := runCommand(fr, opts); err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, c := range fr.calls {
-		if len(c) >= 5 && c[0] == "get" && c[1] == "pods" && c[2] == "a1" && c[3] == "-n" && c[4] == "default" {
-			found = true
+func TestAllNamespaces_KeepsNamespacesAndListsOnce(t *testing.T) {
+	list := `{"items":[{"metadata":{"name":"a1","namespace":"x"}},{"metadata":{"name":"a1","namespace":"y"}},{"metadata":{"name":"b","namespace":"x"}}]}`
+	for _, verb := range []string{"get", "describe", "delete"} {
+		fr := &fakeRunner{outputs: map[string]string{"get pods -o json -A": list}}
+		opts, err := parseArgs([]string{verb, "pods", "a", "-A", "-y"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runCommand(fr, opts); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(fr.targets, " "); got != "x/a1 y/a1" {
+			t.Errorf("%s: targets = %s", verb, got)
+		}
+		if len(fr.calls) != 2 {
+			t.Errorf("%s: want one list and one final call, got %v", verb, fr.calls)
 		}
 	}
-	if !found {
-		t.Fatalf("expected final get to include -n default; calls=%v", fr.calls)
+}
+
+func TestRunMatched_RequiresKind(t *testing.T) {
+	fr := &fakeRunner{}
+	if err := runMatched(fr, "delete", CLIOptions{}, []matchedRef{{name: "a"}}); err == nil || len(fr.calls) != 0 {
+		t.Errorf("expected an error and no kubectl call, got %v, %v", err, fr.calls)
 	}
 }
 
@@ -547,7 +568,7 @@ func TestRegexAndContainsMatching(t *testing.T) {
 	// find a get call with only api-1 in args
 	ok := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := strings.Join(c[2:], " ")
 			if strings.Contains(joined, "api-1") && !strings.Contains(joined, "web-1") && !strings.Contains(joined, " db ") {
 				ok = true
@@ -655,7 +676,7 @@ func TestLabelFilters_Glob_AND_OR(t *testing.T) {
 	hasWeb := false
 	hasApi := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " web-1 ") {
 				hasWeb = true
@@ -689,7 +710,7 @@ func TestAnnotationFilters_Glob_AND_OR(t *testing.T) {
 	hasWeb := false
 	hasApi := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " web-1 ") {
 				hasWeb = true
@@ -720,7 +741,7 @@ func TestAnnotationKeyRegex(t *testing.T) {
 	hasWeb := false
 	hasApi := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " web-1 ") {
 				hasWeb = true
@@ -747,7 +768,7 @@ func TestGroupByLabel_AddsColumn(t *testing.T) {
 	}
 	sawL := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			for i := 2; i < len(c); i++ {
 				if c[i] == "-L" && i+1 < len(c) && c[i+1] == "app" {
 					sawL = true
@@ -776,7 +797,7 @@ func TestNodeFilter_PrefixMatches(t *testing.T) {
 	}
 	onlyA := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " a ") && !strings.Contains(joined, " b ") {
 				onlyA = true
@@ -800,7 +821,7 @@ func TestRestartExpr_GreaterThan(t *testing.T) {
 	}
 	onlyA := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " a ") && !strings.Contains(joined, " b ") {
 				onlyA = true
@@ -824,7 +845,7 @@ func TestReasonFilter_ContainerScoped(t *testing.T) {
 	}
 	onlyA := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " a ") && !strings.Contains(joined, " b ") {
 				onlyA = true
@@ -849,7 +870,7 @@ func TestLabelKeyRegex_Presence(t *testing.T) {
 	}
 	onlyA := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " a ") && !strings.Contains(joined, " b ") {
 				onlyA = true
@@ -939,7 +960,7 @@ func TestLabelFilters_PrefixContainsRegex(t *testing.T) {
 	hasWeb := false
 	hasApi := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " web-1 ") {
 				hasWeb = true
@@ -964,7 +985,7 @@ func TestLabelFilters_PrefixContainsRegex(t *testing.T) {
 	hasWeb = false
 	hasApi = false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " web-1 ") {
 				hasWeb = true
@@ -989,7 +1010,7 @@ func TestLabelFilters_PrefixContainsRegex(t *testing.T) {
 	hasWeb = false
 	hasApi = false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c[2:], " ") + " "
 			if strings.Contains(joined, " web-1 ") {
 				hasWeb = true
@@ -1136,15 +1157,9 @@ func TestRoutes_AllNamespaces_SingleTable(t *testing.T) {
 }
 
 func TestClusterScoped_IgnoresAllNamespaces(t *testing.T) {
-	clearResourceCaches()
 	// Simulate cluster-scoped resource like nodes
 	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	// api-resources responses
-	fr.outputs["api-resources -o name --verbs=list --namespaced=true"] = "pods\nservices\n"
-	fr.outputs["api-resources -o name --verbs=list --namespaced=false"] = "nodes\ncustomresourcedefinitions.apiextensions.k8s.io\n"
-	fr.outputs["api-resources --verbs=list"] = "NAME                              SHORTNAMES   APIGROUP        NAMESPACED   KIND         VERBS\npods                              po           core           true         Pod          [list get]\nservices                         svc          core           true         Service      [list get]\nnodes                                           	             false        Node         [list get]\ncustomresourcedefinitions         crd,crds     apiextensions.k8s.io false        CustomResourceDefinition [list get]\n"
-	// discovery for nodes should NOT include -A
-	fr.outputs["get nodes -o json"] = "{\"items\":[{\"metadata\":{\"name\":\"n1\"}},{\"metadata\":{\"name\":\"n2\"}}]}"
+	fr.outputs["get nodes -o json -A"] = "{\"items\":[{\"metadata\":{\"name\":\"n1\"}},{\"metadata\":{\"name\":\"n2\"}}]}"
 	opts := CLIOptions{Verb: VerbGet, Resource: "nodes", Include: []string{"*"}, Mode: MatchGlob, AllNamespaces: true}
 	opts.DiscoveryFlags = []string{"-A"}
 	if err := runCommand(fr, opts); err != nil {
@@ -1153,7 +1168,7 @@ func TestClusterScoped_IgnoresAllNamespaces(t *testing.T) {
 	// Ensure there was a get nodes call without -A and without -n and containing names
 	saw := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "nodes" {
+		if len(c) >= 3 && c[0] == "get" && c[1] == "-f" {
 			joined := " " + strings.Join(c, " ") + " "
 			if !strings.Contains(joined, " -A ") && !strings.Contains(joined, " -n ") && strings.Contains(joined, " n1 ") && strings.Contains(joined, " n2 ") {
 				saw = true
@@ -1162,90 +1177,6 @@ func TestClusterScoped_IgnoresAllNamespaces(t *testing.T) {
 	}
 	if !saw {
 		t.Fatalf("expected get nodes without -A/-n and with names; calls=%v", fr.calls)
-	}
-}
-
-func TestCanonicalResource_ResolvesCRD_FromSingularAndShortname(t *testing.T) {
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	// api-resources discovery
-	fr.outputs["api-resources -o name --verbs=list"] = "bgppeers.metallb.io\n"
-	// table with columns: NAME SHORTNAMES APIGROUP NAMESPACED KIND VERBS
-	fr.outputs["api-resources --verbs=list"] = strings.Join([]string{
-		"NAME                              SHORTNAMES   APIGROUP        NAMESPACED   KIND         VERBS",
-		"bgppeers                          bgpp        metallb.io      true         BGPPeer      [list get]",
-		"nodes                                           	             false        Node         [list get]",
-	}, "\n")
-	// discovery for canonical resource
-	fr.outputs["get bgppeers.metallb.io -o json"] = discoveryJSON("peer1")
-	// singular form should resolve to plural.group
-	opts := CLIOptions{Verb: VerbGet, Resource: "bgppeer", Include: []string{"*"}, Mode: MatchGlob}
-	if err := runCommand(fr, opts); err != nil {
-		t.Fatal(err)
-	}
-	// Ensure get targeted the canonical name
-	saw := false
-	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "bgppeers.metallb.io" && c[2] == "-o" {
-			saw = true
-		}
-	}
-	if !saw {
-		t.Fatalf("expected discovery to use canonical plural.group; calls=%v", fr.calls)
-	}
-	// shortname should also resolve
-	fr.calls = nil
-	if err := runCommand(fr, CLIOptions{Verb: VerbGet, Resource: "bgpp", Include: []string{"*"}, Mode: MatchGlob}); err != nil {
-		t.Fatal(err)
-	}
-	saw = false
-	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "get" && c[1] == "bgppeers.metallb.io" && c[2] == "-o" {
-			saw = true
-		}
-	}
-	if !saw {
-		t.Fatalf("expected shortname to resolve to canonical; calls=%v", fr.calls)
-	}
-}
-
-func TestResolveCanonical_PassThroughGroupQualified(t *testing.T) {
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	fr.outputs["api-resources -o name --verbs=list"] = "bgppeers.metallb.io\nservices\n"
-	got, err := resolveCanonicalResource(fr, "bgppeers.metallb.io")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "bgppeers.metallb.io" {
-		t.Fatalf("expected pass-through, got %s", got)
-	}
-}
-
-func TestResolveCanonical_AmbiguousShortnameWarnsAndPicksFirst(t *testing.T) {
-	clearResourceCaches()
-	defer clearResourceCaches()
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	// Table: two resources with same shortname "w" in different API groups
-	fr.outputs["api-resources --verbs=list"] = "NAME     SHORTNAMES   APIGROUP    NAMESPACED   KIND\nwidgets  w            wg.a.com    true         Widget\ngadgets  w            wg.b.com    true         Gadget\n"
-	got, err := resolveCanonicalResource(fr, "w")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Sorted canonicals: gadgets.wg.b.com, widgets.wg.a.com → first is gadgets.wg.b.com
-	if got != "gadgets.wg.b.com" {
-		t.Fatalf("expected first canonical when ambiguous, got %s", got)
-	}
-}
-
-func TestIsResourceNamespaced_NamespacedTrue(t *testing.T) {
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	fr.outputs["api-resources -o name --verbs=list --namespaced=true"] = "configmaps\n"
-	fr.outputs["api-resources -o name --verbs=list --namespaced=false"] = "nodes\n"
-	ns, err := isResourceNamespaced(fr, "configmaps")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ns {
-		t.Fatal("expected namespaced=true for configmaps")
 	}
 }
 
@@ -1354,24 +1285,10 @@ func TestReasonsMatch_Unscoped_AllRequired(t *testing.T) {
 	}
 }
 
-func TestEnsureAllNamespacesFlag_AddsWhenMissing(t *testing.T) {
-	flags := []string{"-o", "wide"}
-	got := ensureAllNamespacesFlag(flags)
-	joined := " " + strings.Join(got, " ") + " "
-	if !strings.Contains(joined, " -A ") {
-		t.Fatal("-A not added")
-	}
-}
-
 func TestDescribeClusterScoped_AllNamespaces_NoNamespaceFlag(t *testing.T) {
-	clearResourceCaches()
 	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	// api-resources: nodes cluster-scoped
-	fr.outputs["api-resources -o name --verbs=list --namespaced=true"] = "pods\n"
-	fr.outputs["api-resources -o name --verbs=list --namespaced=false"] = "nodes\n"
-	fr.outputs["api-resources --verbs=list"] = "NAME                              SHORTNAMES   APIGROUP        NAMESPACED   KIND         VERBS\npods                              po           core           true         Pod          [list get]\nnodes                                           	             false        Node         [list get]\n"
 	// discovery
-	fr.outputs["get nodes -o json"] = "{\"items\":[{\"metadata\":{\"name\":\"n1\"}},{\"metadata\":{\"name\":\"n2\"}}]}"
+	fr.outputs["get nodes -o json -A"] = "{\"items\":[{\"metadata\":{\"name\":\"n1\"}},{\"metadata\":{\"name\":\"n2\"}}]}"
 	opts := CLIOptions{Verb: VerbDescribe, Resource: "nodes", Include: []string{"*"}, Mode: MatchGlob, AllNamespaces: true}
 	opts.DiscoveryFlags = []string{"-A"}
 	if err := runCommand(fr, opts); err != nil {
@@ -1380,7 +1297,7 @@ func TestDescribeClusterScoped_AllNamespaces_NoNamespaceFlag(t *testing.T) {
 	// Expect a describe call without -A/-n and with both names
 	saw := false
 	for _, c := range fr.calls {
-		if len(c) >= 3 && c[0] == "describe" && c[1] == "nodes" {
+		if len(c) >= 3 && c[0] == "describe" && c[1] == "-f" {
 			joined := " " + strings.Join(c, " ") + " "
 			if !strings.Contains(joined, " -A ") && !strings.Contains(joined, " -n ") && strings.Contains(joined, " n1 ") && strings.Contains(joined, " n2 ") {
 				saw = true
@@ -1422,38 +1339,6 @@ func TestFilterOutputFlags_EqualsForms(t *testing.T) {
 	joined := " " + strings.Join(got, " ") + " "
 	if strings.Contains(joined, " -o=") || strings.Contains(joined, " --output=") || strings.Contains(joined, " --output ") {
 		t.Fatalf("output flags with equals not filtered: %v", got)
-	}
-}
-
-func TestRunBatched_Logs(t *testing.T) {
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	if err := runBatched(fr, "logs", "pods", []string{"p1", "p2"}, nil, nil, 10, false, false); err != nil {
-		t.Fatal(err)
-	}
-	// Expect two calls: logs p1 and logs p2
-	seen := 0
-	for _, c := range fr.calls {
-		if len(c) >= 2 && c[0] == "logs" && (c[1] == "p1" || c[1] == "p2") {
-			seen++
-		}
-	}
-	if seen != 2 {
-		t.Fatalf("expected 2 logs calls, got %d: %v", seen, fr.calls)
-	}
-}
-
-func TestEnsureAllNamespacesFlag_NoDuplicate(t *testing.T) {
-	flags := []string{"-A", "-o", "json"}
-	got := ensureAllNamespacesFlag(flags)
-	// Should remain single -A
-	count := 0
-	for _, f := range got {
-		if f == "-A" || f == "--all-namespaces" {
-			count++
-		}
-	}
-	if count != 1 {
-		t.Fatalf("expected single -A, got %v", got)
 	}
 }
 
@@ -1615,31 +1500,6 @@ func TestMatchSingle_AllModes(t *testing.T) {
 	}
 }
 
-func TestResourceScopeCache_Used(t *testing.T) {
-	// Seed cache and verify lookup does not require runner outputs
-	resourceScopeCache[strings.ToLower("crd.example.com")] = false
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	ns, err := isResourceNamespaced(fr, "crd.example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ns {
-		t.Fatal("expected cluster-scoped from cache")
-	}
-}
-
-func TestResourceCanonicalCache_Used(t *testing.T) {
-	resourceCanonicalCache[strings.ToLower("foo")] = "things.example.com"
-	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
-	got, err := resolveCanonicalResource(fr, "foo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "things.example.com" {
-		t.Fatalf("expected cached canonical, got %s", got)
-	}
-}
-
 func TestNamespaceFilters_Applied(t *testing.T) {
 	fr := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
 	json := "{\"items\":[{" +
@@ -1657,9 +1517,6 @@ func TestNamespaceFilters_Applied(t *testing.T) {
 	for _, c := range fr.calls {
 		if len(c) >= 2 && c[0] == "get" && c[1] == "-f" {
 			usedFilteredList = true
-		}
-		if len(c) >= 3 && c[0] == "get" && c[1] == "pods" && (c[2] == "a" || c[2] == "b") {
-			t.Fatalf("unexpected direct name call when -A: %v", c)
 		}
 	}
 	if !usedFilteredList {
