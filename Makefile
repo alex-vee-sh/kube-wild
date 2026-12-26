@@ -1,17 +1,16 @@
 BIN := kubectl-wild
-GOOS ?= $(shell go env GOOS)
-GOARCH ?= $(shell go env GOARCH)
 
-.PHONY: build
+.PHONY: build test e2e clean
+
 build:
-	GO111MODULE=on go build -o ./$(BIN) .
+	go build -o ./$(BIN) ./cmd/kubectl-wild
 
-.PHONY: clean
+test:
+	go test ./...
+
+# Needs a cluster: creates and deletes the namespaces wild-e2e-a and wild-e2e-b
+e2e:
+	go test -tags e2e -run E2E -v ./internal/wild
+
 clean:
 	rm -f ./$(BIN)
-
-.PHONY: test
-test:
-	GO111MODULE=on go test ./...
-
-

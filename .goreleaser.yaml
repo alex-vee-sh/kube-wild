@@ -1,24 +1,24 @@
 version: 2
 
-before:
-  hooks:
-    - go mod download
-
 builds:
   - id: kubectl-wild
-    main: ./
+    main: ./cmd/kubectl-wild
     binary: kubectl-wild
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Tag }} -X main.commit={{ .ShortCommit }} -X main.date={{ .CommitDate }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
 
 archives:
-  - builds: [kubectl-wild]
-    # Match krew-friendly file names (no tag in filename)
+  - ids: [kubectl-wild]
+    # .krew.yaml relies on these names and on tar.gz for every platform
     name_template: kubectl-wild_{{ .Os }}_{{ .Arch }}
-    wrap_in_directory: false
-    format: tar.gz
+    formats: [tar.gz]
     files:
       - LICENSE
 
@@ -26,7 +26,6 @@ checksum:
   name_template: SHA256SUMS.txt
 
 release:
-  # Let goreleaser create the GitHub Release if invoked with GITHUB_TOKEN
-  draft: false
-  prerelease: false
-
+  # Keep the notes of a release that was written on GitHub
+  mode: keep-existing
+  prerelease: auto

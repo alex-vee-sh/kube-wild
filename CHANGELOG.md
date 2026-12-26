@@ -6,6 +6,8 @@
 - Performance: `-A` downloads the list once instead of twice, and the extra `kubectl api-resources` calls are gone.
 - Change: `get` always runs as one call and prints one table. `--batch-size` applies to `delete` and `describe`.
 - Change: kubectl alone resolves resource names. If a shortname exists in several API groups, kubectl's own choice is used.
+- Install: `go install github.com/alex-vee-sh/kube-wild/cmd/kubectl-wild@latest` works. The module path now matches the repository.
+- Releases: built by GoReleaser with the latest Go, after the full test suite passes. Archive names are unchanged.
 
 ## v1.1.0
 

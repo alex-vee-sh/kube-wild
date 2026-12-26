@@ -1,13 +1,11 @@
-package main
+package wild
 
 import (
 	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
-	"time"
 
 	"golang.org/x/term"
 )
@@ -19,16 +17,8 @@ type matchedRef struct {
 }
 
 // errNoMatch is a sentinel returned when --fail-if-empty is set and nothing matched.
-// main() detects it and exits 1 without printing an additional message.
+// Run detects it and exits 1 without printing an additional message.
 var errNoMatch = fmt.Errorf("")
-
-// These are intended to be overridden at build time via -ldflags, e.g.:
-// -ldflags "-X main.version=v1.0.1 -X main.commit=abc123 -X main.date=2025-11-01"
-var (
-	version = "dev"
-	commit  = ""
-	date    = ""
-)
 
 func printUsage() {
 	fmt.Fprintf(os.Stderr, "Usage:\n")
@@ -101,56 +91,46 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "  kubectl wild delete pods -p te -n default          # Delete with confirm\n")
 }
 
-func main() {
-	argv := os.Args[1:]
+// Run executes a kubectl-wild command line and returns the process exit code.
+// version is the text that --version prints.
+func Run(argv []string, version string) int {
 	if len(argv) == 0 {
 		printUsage()
-		os.Exit(2)
+		return 2
 	}
-
-	if argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
+	if argv[0] == "help" || wantsHelp(argv) {
 		printUsage()
-		return
+		return 0
 	}
-	for _, arg := range argv[1:] {
-		if arg == "--" {
-			break
-		}
-		if arg == "-h" || arg == "--help" {
-			printUsage()
-			return
-		}
-	}
-
 	if argv[0] == "-v" || argv[0] == "--version" || argv[0] == "version" {
-		// Print version info and exit
-		v := version
-		if v == "" {
-			v = "dev"
-		}
-		if commit != "" && date != "" {
-			fmt.Printf("kubectl-wild %s (%s, %s)\n", v, commit, date)
-		} else if commit != "" {
-			fmt.Printf("kubectl-wild %s (%s)\n", v, commit)
-		} else {
-			fmt.Printf("kubectl-wild %s\n", v)
-		}
-		return
+		fmt.Println("kubectl-wild " + version)
+		return 0
 	}
 
 	opts, err := parseArgs(argv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		return 2
 	}
-
-	runner := ExecRunner{}
-	if err := runCommand(runner, opts); err != nil {
+	if err := runCommand(ExecRunner{}, opts); err != nil {
 		if err != errNoMatch {
 			fmt.Fprintln(os.Stderr, err)
 		}
-		os.Exit(1)
+		return 1
 	}
+	return 0
+}
+
+func wantsHelp(argv []string) bool {
+	for _, arg := range argv {
+		switch arg {
+		case "--":
+			return false
+		case "-h", "--help":
+			return true
+		}
+	}
+	return false
 }
 
 // runVerbPassthrough passes through directly to kubectl without discovery/filtering
@@ -160,9 +140,6 @@ func runVerbPassthrough(runner Runner, opts CLIOptions) error {
 	if opts.Verb == VerbGet && opts.GroupByLabel != "" {
 		if !containsFlag(opts.FinalFlags, "-L") && !containsFlagWithPrefix(opts.FinalFlags, "-L=") {
 			args = append(args, "-L", opts.GroupByLabel)
-		}
-		if opts.ColorizeLabels {
-			// Note: can't show colored summary without discovery, but that's OK for passthrough
 		}
 	}
 	args = append(args, opts.DiscoveryFlags...)
@@ -185,9 +162,7 @@ func runCommand(runner Runner, opts CLIOptions) error {
 		runner = connectionRunner{Runner: runner, flags: opts.ConnectionFlags}
 	}
 	// Never ignore a filter: a wider match than the user asked for is dangerous with delete
-	hasPodFilters := len(opts.PodStatuses) > 0 || opts.Unhealthy || opts.RestartExpr != "" ||
-		opts.ContainersNotReady || len(opts.ReasonFilters) > 0
-	if hasPodFilters && !isPodResource(opts.Resource) {
+	if hasPodFilters(opts) && !isPodResource(opts.Resource) {
 		return fmt.Errorf("pod health filters (--unhealthy, --pod-status, --restarts, --containers-not-ready, --reason) only work with pods, got: %s", opts.Resource)
 	}
 	// Optimization: if pattern is "*" (match all) and no filters are applied, skip discovery
@@ -238,332 +213,18 @@ func runCommand(runner Runner, opts CLIOptions) error {
 			}
 		}
 	}
-	// Build list of target names (either name or ns/name when -A)
-	// Pre-compile regexes for performance; validate user input instead of panicking
-	nsRegexes := make([]*regexp.Regexp, 0, len(opts.NsRegex))
-	for _, reStr := range opts.NsRegex {
-		re, err := regexp.Compile(reStr)
-		if err != nil {
-			return fmt.Errorf("invalid namespace regex %q: %w", reStr, err)
-		}
-		nsRegexes = append(nsRegexes, re)
+	f, err := newFilter(opts)
+	if err != nil {
+		return err
 	}
-	labelKeyRegexes := make([]*regexp.Regexp, 0, len(opts.LabelKeyRegex))
-	for _, reStr := range opts.LabelKeyRegex {
-		re, err := regexp.Compile(reStr)
-		if err != nil {
-			return fmt.Errorf("invalid label-key regex %q: %w", reStr, err)
-		}
-		labelKeyRegexes = append(labelKeyRegexes, re)
-	}
-	annotationKeyRegexes := make([]*regexp.Regexp, 0, len(opts.AnnotationKeyRegex))
-	for _, reStr := range opts.AnnotationKeyRegex {
-		re, err := regexp.Compile(reStr)
-		if err != nil {
-			return fmt.Errorf("invalid annotation-key regex %q: %w", reStr, err)
-		}
-		annotationKeyRegexes = append(annotationKeyRegexes, re)
-	}
-	nodeRegexes := make([]*regexp.Regexp, 0, len(opts.NodeRegex))
-	for _, reStr := range opts.NodeRegex {
-		re, err := regexp.Compile(reStr)
-		if err != nil {
-			return fmt.Errorf("invalid node regex %q: %w", reStr, err)
-		}
-		nodeRegexes = append(nodeRegexes, re)
-	}
-	// Pre-compute node exact map for fast lookup (only if many nodes)
-	var nodeExactMap map[string]bool
-	if len(opts.NodeExact) > 3 {
-		nodeExactMap = make(map[string]bool, len(opts.NodeExact))
-		for _, n := range opts.NodeExact {
-			nodeExactMap[n] = true
-		}
-	}
-	// Pre-compile include/exclude regexes when in regex mode
-	var includeRegexes []*regexp.Regexp
-	var excludeRegexes []*regexp.Regexp
-	if opts.Mode == MatchRegex {
-		includeRegexes = make([]*regexp.Regexp, 0, len(opts.Include))
-		for _, pattern := range opts.Include {
-			expr := pattern
-			if opts.IgnoreCase {
-				expr = "(?i)" + pattern
-			}
-			re, err := regexp.Compile(expr)
-			if err != nil {
-				return fmt.Errorf("invalid include regex %q: %w", pattern, err)
-			}
-			includeRegexes = append(includeRegexes, re)
-		}
-		excludeRegexes = make([]*regexp.Regexp, 0, len(opts.Exclude))
-		for _, pattern := range opts.Exclude {
-			expr := pattern
-			if opts.IgnoreCase {
-				expr = "(?i)" + pattern
-			}
-			re, err := regexp.Compile(expr)
-			if err != nil {
-				return fmt.Errorf("invalid exclude regex %q: %w", pattern, err)
-			}
-			excludeRegexes = append(excludeRegexes, re)
-		}
-	}
-	// Pre-compile label/annotation regex filters
-	labelFilters := make([]LabelFilter, len(opts.LabelFilters))
-	for i, lf := range opts.LabelFilters {
-		labelFilters[i] = lf
-		if lf.Mode == LabelRegex {
-			re, err := regexp.Compile(lf.Pattern)
-			if err != nil {
-				return fmt.Errorf("invalid label regex for key %q (pattern %q): %w", lf.Key, lf.Pattern, err)
-			}
-			labelFilters[i].CompiledRegex = re
-		}
-	}
-	annotationFilters := make([]LabelFilter, len(opts.AnnotationFilters))
-	for i, af := range opts.AnnotationFilters {
-		annotationFilters[i] = af
-		if af.Mode == LabelRegex {
-			re, err := regexp.Compile(af.Pattern)
-			if err != nil {
-				return fmt.Errorf("invalid annotation regex for key %q (pattern %q): %w", af.Key, af.Pattern, err)
-			}
-			annotationFilters[i].CompiledRegex = re
-		}
-	}
-	// Pre-compute duplicate detection for label filters (avoid allocation in hot path)
-	labelFiltersHaveDuplicates := false
-	var labelFiltersByKey map[string][]LabelFilter
-	if len(labelFilters) > 1 {
-		seenKeys := make(map[string]bool, len(labelFilters))
-		for _, lf := range labelFilters {
-			if seenKeys[lf.Key] {
-				labelFiltersHaveDuplicates = true
-				break
-			}
-			seenKeys[lf.Key] = true
-		}
-		if labelFiltersHaveDuplicates {
-			// Pre-compute grouped filters
-			labelFiltersByKey = make(map[string][]LabelFilter, len(labelFilters))
-			for _, lf := range labelFilters {
-				labelFiltersByKey[lf.Key] = append(labelFiltersByKey[lf.Key], lf)
-			}
-		}
-	}
-	// Pre-compute duplicate detection for annotation filters (avoid allocation in hot path)
-	annotationFiltersHaveDuplicates := false
-	var annotationFiltersByKey map[string][]LabelFilter
-	if len(annotationFilters) > 1 {
-		seenKeys := make(map[string]bool, len(annotationFilters))
-		for _, af := range annotationFilters {
-			if seenKeys[af.Key] {
-				annotationFiltersHaveDuplicates = true
-				break
-			}
-			seenKeys[af.Key] = true
-		}
-		if annotationFiltersHaveDuplicates {
-			// Pre-compute grouped filters
-			annotationFiltersByKey = make(map[string][]LabelFilter, len(annotationFilters))
-			for _, af := range annotationFilters {
-				annotationFiltersByKey[af.Key] = append(annotationFiltersByKey[af.Key], af)
-			}
-		}
-	}
-	// Pre-compute namespace exact match map for O(1) lookup (when there are many exact namespaces)
-	var nsExactMap map[string]bool
-	if len(opts.NsExact) > 3 {
-		// Use map for 4+ exact namespaces (threshold chosen for performance)
-		nsExactMap = make(map[string]bool, len(opts.NsExact))
-		for _, ns := range opts.NsExact {
-			nsExactMap[ns] = true
-		}
-	}
-	matcher := Matcher{
-		Mode:                            opts.Mode,
-		Includes:                        opts.Include,
-		Excludes:                        opts.Exclude,
-		IgnoreCase:                      opts.IgnoreCase,
-		IncludeRegexes:                  includeRegexes,
-		ExcludeRegexes:                  excludeRegexes,
-		NsExact:                         opts.NsExact,
-		NsPrefix:                        opts.NsPrefix,
-		NsRegex:                         nsRegexes,
-		NsExactMap:                      nsExactMap,
-		FuzzyMaxDistance:                opts.FuzzyMaxDistance,
-		LabelFilters:                    labelFilters,
-		LabelKeyRegex:                   labelKeyRegexes,
-		LabelFiltersHaveDuplicates:      labelFiltersHaveDuplicates,
-		LabelFiltersByKey:               labelFiltersByKey,
-		AnnotationFilters:               annotationFilters,
-		AnnotationKeyRegex:              annotationKeyRegexes,
-		AnnotationFiltersHaveDuplicates: annotationFiltersHaveDuplicates,
-		AnnotationFiltersByKey:          annotationFiltersByKey,
-	}
-	// Pre-allocate matched slice with estimated capacity (assume ~10% match rate for large lists)
-	estimatedCapacity := len(refs) / 10
-	if estimatedCapacity < 10 {
-		estimatedCapacity = 10
-	}
-	if estimatedCapacity > len(refs) {
-		estimatedCapacity = len(refs)
-	}
-	if estimatedCapacity == 0 {
-		estimatedCapacity = 1
-	}
-	matched := make([]matchedRef, 0, estimatedCapacity)
-	// Pre-compute if we need labels (for group-by-label or colorize)
-	needsLabels := opts.GroupByLabel != "" || opts.ColorizeLabels
+	var matched []matchedRef
 	for _, r := range refs {
-		// Optimize filter order: check cheapest filters first for early exit
-		// 1. Namespace filter (cheapest - simple string comparison)
-		if !matcher.NamespaceAllowed(r.Namespace) {
-			continue
+		if f.allows(r) {
+			matched = append(matched, matchedRef{
+				apiVersion: r.APIVersion, kind: r.Kind,
+				ns: r.Namespace, name: r.Name, labels: r.Labels,
+			})
 		}
-		// 2. Name matching (moderate cost - pattern matching)
-		if !matcher.MatchesRef(r.Namespace, r.Name) {
-			continue
-		}
-		// 3. Label filters (more expensive - map lookups and pattern matching)
-		if !matcher.LabelsAllowed(r.Labels) {
-			continue
-		}
-		// 4. Annotation filters (more expensive - map lookups and pattern matching)
-		if !matcher.AnnotationsAllowed(r.Annotations) {
-			continue
-		}
-		// All basic filters passed, now check resource-specific filters
-		// Age filters
-		if opts.OlderThan > 0 || opts.YoungerThan > 0 {
-			age := time.Since(r.CreatedAt)
-			if opts.OlderThan > 0 && age < opts.OlderThan {
-				continue
-			}
-			if opts.YoungerThan > 0 && age > opts.YoungerThan {
-				continue
-			}
-		}
-		// Node filters
-		if len(opts.NodeExact) > 0 || len(opts.NodePrefix) > 0 || len(nodeRegexes) > 0 {
-			if !nodeAllowedFast(r.NodeName, opts.NodeExact, nodeExactMap, opts.NodePrefix, nodeRegexes) {
-				continue
-			}
-		}
-		// Pod status filters (only when resource == pods)
-		if len(opts.PodStatuses) > 0 {
-			matchesAny := false
-			// Pre-lowercase pod phase once for comparison
-			phaseLower := ""
-			if r.PodPhase != "" {
-				phaseLower = strings.ToLower(r.PodPhase)
-			}
-			for _, s := range opts.PodStatuses {
-				ls := strings.ToLower(s)
-				switch ls {
-				case "running", "pending", "succeeded", "failed", "unknown":
-					// Phase-based match (use pre-lowercased phase)
-					if phaseLower == ls {
-						if ls == "running" {
-							// Ensure no extra reasons beyond phase/"Running" (exclude CrashLoopBackOff, Error, etc.)
-							// Optimize: check common cases first without EqualFold
-							extra := false
-							for _, reason := range r.PodReasons {
-								// Fast path: exact match (most common)
-								if reason == r.PodPhase || reason == "Running" {
-									continue
-								}
-								// Slow path: case-insensitive match only if needed
-								if strings.EqualFold(reason, r.PodPhase) || strings.EqualFold(reason, "Running") {
-									continue
-								}
-								extra = true
-								break
-							}
-							if !extra {
-								matchesAny = true
-							}
-						} else {
-							matchesAny = true
-						}
-					}
-				default:
-					// Container reason match - optimize with fast path
-					for _, reason := range r.PodReasons {
-						// Fast path: exact match (most common)
-						if reason == s {
-							matchesAny = true
-							break
-						}
-						// Slow path: case-insensitive match only if needed
-						if strings.EqualFold(reason, s) {
-							matchesAny = true
-							break
-						}
-					}
-				}
-				if matchesAny {
-					break
-				}
-			}
-			if !matchesAny {
-				continue
-			}
-		}
-		// Restart expression filter
-		if opts.RestartExpr != "" {
-			if !compareIntExpr(r.TotalRestarts, opts.RestartExpr) {
-				continue
-			}
-		}
-		// Containers not ready
-		if opts.ContainersNotReady {
-			if r.NotReadyContainers == 0 {
-				continue
-			}
-		}
-		// Reason filters (optionally container-scoped)
-		if len(opts.ReasonFilters) > 0 {
-			if !reasonsMatch(r, opts.ReasonFilters, opts.ContainerScope) {
-				continue
-			}
-		}
-		if opts.Unhealthy {
-			// unhealthy: everything that is NOT clean Running and NOT Succeeded
-			// Optimize: use direct comparison first, then EqualFold if needed
-			isRunningClean := r.PodPhase == "Running" || strings.EqualFold(r.PodPhase, "Running")
-			if isRunningClean {
-				for _, reason := range r.PodReasons {
-					// Fast path: exact match
-					if reason == r.PodPhase || reason == "Running" {
-						continue
-					}
-					// Slow path: case-insensitive match only if needed
-					if strings.EqualFold(reason, r.PodPhase) || strings.EqualFold(reason, "Running") {
-						continue
-					}
-					isRunningClean = false
-					break
-				}
-			}
-			isSucceeded := r.PodPhase == "Succeeded" || strings.EqualFold(r.PodPhase, "Succeeded")
-			if isRunningClean || isSucceeded {
-				continue
-			}
-		}
-		// Only copy labels if needed (for group-by-label or colorize)
-		var labelsCopy map[string]string
-		if needsLabels && r.Labels != nil {
-			labelsCopy = make(map[string]string, len(r.Labels))
-			for k, v := range r.Labels {
-				labelsCopy[k] = v
-			}
-		}
-		matched = append(matched, matchedRef{
-			apiVersion: r.APIVersion, kind: r.Kind,
-			ns: r.Namespace, name: r.Name, labels: labelsCopy,
-		})
 	}
 	if opts.Debug {
 		fmt.Fprintf(os.Stderr, "[debug] matched after filters: %d\n", len(matched))
@@ -650,111 +311,6 @@ func runCommand(runner Runner, opts CLIOptions) error {
 	default:
 		return fmt.Errorf("unsupported verb: %s", opts.Verb)
 	}
-}
-
-// nodeAllowedFast is an optimized version that accepts a pre-computed map for exact matches
-func nodeAllowedFast(node string, nodeExact []string, nodeExactMap map[string]bool, nodePrefix []string, nodeRegexes []*regexp.Regexp) bool {
-	if len(nodeExact) == 0 && len(nodePrefix) == 0 && len(nodeRegexes) == 0 {
-		return true
-	}
-	// Optimize: use map for exact matches when available (O(1) vs O(n))
-	if nodeExactMap != nil {
-		if nodeExactMap[node] {
-			return true
-		}
-	} else {
-		// Fallback: iterate for exact matches (when map not pre-computed)
-		for _, n := range nodeExact {
-			if node == n {
-				return true
-			}
-		}
-	}
-	for _, p := range nodePrefix {
-		if strings.HasPrefix(node, p) {
-			return true
-		}
-	}
-	for _, re := range nodeRegexes {
-		if re.MatchString(node) {
-			return true
-		}
-	}
-	return false
-}
-
-// nodeAllowed is kept for backward compatibility with tests
-func nodeAllowed(node string, nodeExact []string, nodePrefix []string, nodeRegexes []*regexp.Regexp) bool {
-	return nodeAllowedFast(node, nodeExact, nil, nodePrefix, nodeRegexes)
-}
-
-func compareIntExpr(val int, expr string) bool {
-	// Supports >N, >=N, <N, <=N, =N or just N (treated as =N)
-	op := ""
-	numStr := expr
-	if strings.HasPrefix(expr, ">=") || strings.HasPrefix(expr, "<=") {
-		op = expr[:2]
-		numStr = expr[2:]
-	} else if strings.HasPrefix(expr, ">") || strings.HasPrefix(expr, "<") || strings.HasPrefix(expr, "=") {
-		op = expr[:1]
-		numStr = expr[1:]
-	} else {
-		op = "="
-	}
-	n := 0
-	for i := 0; i < len(numStr); i++ {
-		c := numStr[i]
-		if c < '0' || c > '9' {
-			return false
-		}
-		n = n*10 + int(c-'0')
-	}
-	switch op {
-	case ">":
-		return val > n
-	case ">=":
-		return val >= n
-	case "<":
-		return val < n
-	case "<=":
-		return val <= n
-	case "=":
-		return val == n
-	default:
-		return false
-	}
-}
-
-func reasonsMatch(r NameRef, reasons []string, container string) bool {
-	if container == "" {
-		for _, want := range reasons {
-			matched := false
-			for _, have := range r.PodReasons {
-				if strings.EqualFold(have, want) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-		}
-		return true
-	}
-	vals := r.ReasonsByContainer[container]
-	for _, want := range reasons {
-		matched := false
-		for _, have := range vals {
-			if strings.EqualFold(have, want) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	return true
 }
 
 func promptYesNo(prompt string) (bool, error) {
