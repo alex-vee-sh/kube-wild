@@ -1331,7 +1331,7 @@ func TestNodeAllowed_ExactAndRegex(t *testing.T) {
 		t.Fatal("exact node match failed")
 	}
 	nodeExact = []string{}
-	nodeRegexes = []*regexp.Regexp{regexp.MustCompile("^work-\\d+$")}
+	nodeRegexes = []*regexp.Regexp{regexp.MustCompile(`^work-\d+$`)}
 	if !nodeAllowed("work-1", nodeExact, nodePrefix, nodeRegexes) || nodeAllowed("x", nodeExact, nodePrefix, nodeRegexes) {
 		t.Fatal("regex node match failed")
 	}
@@ -1400,8 +1400,8 @@ func TestColorize_Functions(t *testing.T) {
 	if colorize("x", true, true) != "x" {
 		t.Fatal("no-color should passthrough")
 	}
-	if colorForValue("abc") == colorForValue("abc") {
-		// same value deterministic, but we cannot assert specific code; ensure non-empty
+	if colorForValue("abc") == "" {
+		t.Fatal("expected a color code")
 	}
 }
 

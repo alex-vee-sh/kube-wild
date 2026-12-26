@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -49,9 +50,9 @@ type CLIOptions struct {
 	OlderThan        time.Duration
 	YoungerThan      time.Duration
 	PodStatuses      []string
-	Unhealthy   bool
-	Debug       bool
-	FailIfEmpty bool
+	Unhealthy        bool
+	Debug            bool
+	FailIfEmpty      bool
 
 	// Label filtering and grouping
 	LabelFilters   []LabelFilter
@@ -76,6 +77,8 @@ type CLIOptions struct {
 	ReasonFilters      []string
 	ContainerScope     string // container name to scope reason/restart checks
 
+	// Flags that choose the cluster and user, sent with every kubectl call
+	ConnectionFlags []string
 	// Raw flags for discovery `kubectl get ... -o json`
 	DiscoveryFlags []string
 	// Raw flags for final `kubectl <verb> ...`
@@ -103,7 +106,8 @@ func defaultCLIOptions() CLIOptions {
 //	--regex, --contains, --match <p>, --exclude <p>, --ignore-case
 //	--yes, -y, --dry-run, --batch-size <n>
 //
-// Other flags are forwarded. -A and -n/--namespace affect discovery and final.
+// Known kubectl flags are forwarded to the calls they apply to (see kubectl_flags.go);
+// unknown flags are an error. -A and -n/--namespace affect discovery and final.
 func parseArgs(argv []string) (CLIOptions, error) {
 	opts := defaultCLIOptions()
 	opts.Verb = Verb(argv[0])
@@ -123,41 +127,20 @@ func parseArgs(argv []string) (CLIOptions, error) {
 		head = argv
 	}
 
-	// Determine resource and pattern positions with sensible defaults
 	// Format: <verb> [<resource>] [<pattern>] [flags...]
-	includeWasDefault := false
-	// Default resource to pods if absent or next token is a flag
-	// Don't normalize here - let resolveCanonicalResource handle it dynamically via kubectl api-resources
-	if len(head) > 1 && !strings.HasPrefix(head[1], "-") {
-		opts.Resource = head[1]
-	} else {
-		opts.Resource = "pods"
+	// Resource defaults to pods if absent or if the next token is a flag.
+	// Don't normalize it here: kubectl itself handles shortnames and singular forms.
+	opts.Resource = "pods"
+	rest := head[1:]
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		opts.Resource = rest[0]
+		rest = rest[1:]
 	}
-	// Compute index after resource: if a resource token was present (even if normalized), advance by one
-	idxAfterRes := 1
-	if len(head) > 1 && !strings.HasPrefix(head[1], "-") {
-		idxAfterRes = 2
+	var flags []string
+	for _, arg := range rest {
+		flags = append(flags, expandFlag(arg)...)
 	}
-	// Pattern present?
-	if len(head) > idxAfterRes && !strings.HasPrefix(head[idxAfterRes], "-") {
-		opts.Include = append(opts.Include, head[idxAfterRes])
-		includeWasDefault = false
-		// flags start after pattern
-		// flags slice defined below
-	} else {
-		// Default include pattern based on mode (mode may change later; adjust afterwards if needed)
-		opts.Include = append(opts.Include, "*")
-		includeWasDefault = true
-	}
-	// flags start after resource and optional pattern
-	flagsStart := idxAfterRes
-	if !includeWasDefault {
-		flagsStart = idxAfterRes + 1
-	}
-	if flagsStart > len(head) {
-		flagsStart = len(head)
-	}
-	flags := head[flagsStart:]
+	var prefixes []string
 
 	// process flags, splitting plugin vs passthrough
 	for i := 0; i < len(flags); i++ {
@@ -197,14 +180,14 @@ func parseArgs(argv []string) (CLIOptions, error) {
 			if i+1 >= len(flags) {
 				return opts, fmt.Errorf("--prefix requires a value")
 			}
-			opts.Include = append(opts.Include, flags[i+1]+"*")
+			prefixes = append(prefixes, flags[i+1])
 			i++
 			continue
 		case "-p":
 			if i+1 >= len(flags) {
 				return opts, fmt.Errorf("-p requires a value")
 			}
-			opts.Include = append(opts.Include, flags[i+1]+"*")
+			prefixes = append(prefixes, flags[i+1])
 			i++
 			continue
 		case "--ignore-case":
@@ -223,8 +206,11 @@ func parseArgs(argv []string) (CLIOptions, error) {
 		case "--yes", "-y":
 			opts.Yes = true
 			continue
-		case "--dry-run":
+		case "--dry-run", "--dry-run=client", "--dry-run=true":
 			opts.DryRun = true
+			continue
+		case "--dry-run=server":
+			opts.ServerDryRun = true
 			continue
 		case "--match":
 			if i+1 >= len(flags) {
@@ -525,68 +511,42 @@ func parseArgs(argv []string) (CLIOptions, error) {
 			opts.DiscoveryFlags = append(opts.DiscoveryFlags, f)
 			continue
 		}
-		// equals-form namespace flags (e.g., -n=dev, --namespace=dev)
-		if strings.HasPrefix(f, "-n=") || strings.HasPrefix(f, "--namespace=") {
-			val := f[strings.Index(f, "=")+1:]
-			if containsGlob(val) {
-				if strings.HasSuffix(val, "*") && !strings.ContainsAny(val[:len(val)-1], "*?") {
-					opts.NsPrefix = append(opts.NsPrefix, strings.TrimSuffix(val, "*"))
-				} else {
-					opts.NsRegex = append(opts.NsRegex, globToRegex(val))
-				}
-				opts.AllNamespaces = true
-				// Ensure discovery uses -A; do not forward -n
-				opts.DiscoveryFlags = append(opts.DiscoveryFlags, "-A")
-				continue
-			}
-			// Exact namespace: forward as -n <ns> for discovery and remember for finals
-			opts.DiscoveryFlags = append(opts.DiscoveryFlags, "-n", val)
-			opts.Namespace = val
-			continue
-		}
-
 		// Check if this looks like a pattern (non-flag token) rather than a passthrough flag
 		// Patterns can appear anywhere in the command, not just at position 2
 		if !strings.HasPrefix(f, "-") {
 			// This is a positional argument (likely a pattern), add to includes
-			// If we had a default pattern, remove it before adding the real one
-			if includeWasDefault && len(opts.Include) == 1 && opts.Include[0] == "*" {
-				opts.Include = nil
-				includeWasDefault = false
-			}
 			opts.Include = append(opts.Include, f)
 			continue
 		}
 
-		// output control flags for discovery should be filtered later; keep for final
-		opts.DiscoveryFlags = append(opts.DiscoveryFlags, f)
-		opts.FinalFlags = append(opts.FinalFlags, f)
+		used, err := opts.addKubectlFlag(flags, i)
+		if err != nil {
+			return opts, err
+		}
+		i += used - 1
 	}
-	// If pattern was defaulted earlier and mode changed, adjust default pattern accordingly
-	if includeWasDefault {
+
+	// Prefixes are written in the pattern language of the chosen mode
+	for _, p := range prefixes {
 		switch opts.Mode {
 		case MatchGlob:
-			if len(opts.Include) == 0 {
-				opts.Include = []string{"*"}
-			}
+			opts.Include = append(opts.Include, p+"*")
 		case MatchRegex:
-			if len(opts.Include) == 0 {
-				opts.Include = []string{".*"}
-			}
-		case MatchContains:
-			if len(opts.Include) == 0 {
-				opts.Include = []string{""}
-			}
-		case MatchFuzzy:
-			if len(opts.Include) == 0 {
-				opts.Include = []string{""}
-			}
+			opts.Include = append(opts.Include, "^"+regexp.QuoteMeta(p))
+		default:
+			return opts, fmt.Errorf("--prefix/-p cannot be combined with --contains or --fuzzy")
 		}
 	}
-	// If we had inserted a default include and user also provided an explicit include (e.g., -p/--prefix/--match), drop the default
-	if includeWasDefault && len(opts.Include) > 1 {
-		// Remove the first entry which is the default
-		opts.Include = opts.Include[1:]
+	// Without any pattern, match everything
+	if len(opts.Include) == 0 {
+		switch opts.Mode {
+		case MatchGlob:
+			opts.Include = []string{"*"}
+		case MatchRegex:
+			opts.Include = []string{".*"}
+		default:
+			opts.Include = []string{""}
+		}
 	}
 
 	// Stern-like behavior: in glob mode, a pattern with no wildcards is treated as prefix.
