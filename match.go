@@ -25,6 +25,8 @@ type levenshteinRows struct {
 }
 
 type NameRef struct {
+	APIVersion         string
+	Kind               string
 	Namespace          string
 	Name               string
 	CreatedAt          time.Time

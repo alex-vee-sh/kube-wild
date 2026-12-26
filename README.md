@@ -143,11 +143,9 @@ kubectl wild top pods -A --containers 'high-cpu-*'
 Dynamic CRD support
 -------------------
 
-- Resource names are resolved dynamically using `kubectl api-resources` each run.
-- You can pass plural, singular, shortname, or group-qualified forms, e.g.:
-  - `bgppeers`, `bgppeer`, `bgpp`, or `bgppeers.metallb.io` → canonicalized to `bgppeers.metallb.io`.
+- `kubectl` resolves the resource, so plural, singular, shortname and group-qualified forms all work, e.g. `bgppeers`, `bgppeer`, `bgpp` or `bgppeers.metallb.io`.
 - For namespaced CRDs, `-A` is used for discovery and for the single-table `get` view.
-- For cluster-scoped resources (e.g., `nodes`, `customresourcedefinitions.apiextensions.k8s.io`), `-A`/`-n` are not forwarded.
+- For cluster-scoped resources (e.g., `nodes`, `customresourcedefinitions.apiextensions.k8s.io`), `-A`/`-n` have no effect.
 
 Delete preview and colors
 -------------------------

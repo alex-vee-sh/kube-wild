@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Performance: matches are passed to kubectl in a file instead of by name. kubectl looks up names at about 5 per second, so 50 matches took 8 seconds; they now take a fraction of a second.
+- Performance: `-A` downloads the list once instead of twice, and the extra `kubectl api-resources` calls are gone.
+- Change: `get` always runs as one call and prints one table. `--batch-size` applies to `delete` and `describe`.
+- Change: kubectl alone resolves resource names. If a shortname exists in several API groups, kubectl's own choice is used.
 - Safety: pod health filters (`--unhealthy`, `--pod-status`, `--restarts`, `--containers-not-ready`, `--reason`) now work with `po` and `pod`. They used to be ignored unless the resource was typed `pods`, so `delete po --unhealthy` selected every pod. With any other resource they are now an error.
 - Safety: with `-A`, `--exclude` is always honored, and patterns match the resource name only. A pattern that contains a `/`, such as `prod/web-*`, matches `namespace/name`.
 - Fix: kubectl flags with a separate value work (`-o wide`, `-l app=web`, `--context prod`), as do compact forms (`-owide`, `-nprod`, `--ns=prod`). The value used to be read as a name pattern.

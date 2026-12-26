@@ -20,15 +20,14 @@ type listRunner struct{ fakeRunner }
 func (l *listRunner) CaptureKubectl(args []string) ([]byte, []byte, error) {
 	l.calls = append(l.calls, args)
 	if strings.Contains(strings.Join(args, " "), "-o json") {
-		return []byte(podListJSON), nil, nil
+		return []byte(withKind(podListJSON)), nil, nil
 	}
-	return []byte("pods\n"), nil, nil
+	return nil, nil, nil
 }
 
 // runCLI parses and runs a command line, and returns what it printed and the kubectl calls.
 func runCLI(t *testing.T, args ...string) (string, [][]string, error) {
 	t.Helper()
-	clearResourceCaches()
 	opts, err := parseArgs(args)
 	if err != nil {
 		return "", nil, err
@@ -112,16 +111,16 @@ func TestRejectedCommands(t *testing.T) {
 func TestFlagRouting(t *testing.T) {
 	const discovery = "get pods -o json"
 	tests := []struct{ args, list, final string }{
-		{"get pods db -o wide", discovery, "get pods db-0 -o wide"},
-		{"get pods db -owide", discovery, "get pods db-0 -o wide"},
-		{"get pods db -o=wide", discovery, "get pods db-0 -o wide"},
-		{"get pods db --output=wide", discovery, "get pods db-0 --output=wide"},
-		{"get pods -o wide db", discovery, "get pods db-0 -o wide"},
-		{"get pods db -l app=web", discovery + " -l app=web", "get pods db-0"},
-		{"get pods db -napi-prod -w", discovery + " -n api-prod", "get pods db-0 -n api-prod -w"},
-		{"get pods db --context c", "--context c " + discovery, "--context c get pods db-0"},
-		{"delete pods db -y --force --grace-period 0", discovery, "delete pods db-0 --force --grace-period 0"},
-		{"delete pods db -y --dry-run=server", discovery, "delete pods db-0 --dry-run=server"},
+		{"get pods db -o wide", discovery, "get -f db-0 -o wide"},
+		{"get pods db -owide", discovery, "get -f db-0 -o wide"},
+		{"get pods db -o=wide", discovery, "get -f db-0 -o wide"},
+		{"get pods db --output=wide", discovery, "get -f db-0 --output=wide"},
+		{"get pods -o wide db", discovery, "get -f db-0 -o wide"},
+		{"get pods db -l app=web", discovery + " -l app=web", "get -f db-0"},
+		{"get pods db -napi-prod -w", discovery + " -n api-prod", "get -f db-0 -w"},
+		{"get pods db --context c", "--context c " + discovery, "--context c get -f db-0"},
+		{"delete pods db -y --force --grace-period 0", discovery, "delete -f db-0 --force --grace-period 0"},
+		{"delete pods db -y --dry-run=server", discovery, "delete -f db-0 --dry-run=server"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.args, func(t *testing.T) {
@@ -142,9 +141,8 @@ func TestDeletePreviewOmitsDeleteFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clearResourceCaches()
 	runner := &listRunner{}
-	if err := previewAsTable(runner, opts, []matchedRef{{ns: "api-prod", name: "db-0"}}); err != nil {
+	if err := previewAsTable(runner, opts, []matchedRef{{apiVersion: "v1", kind: "Pod", ns: "api-prod", name: "db-0"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, call := range runner.calls {

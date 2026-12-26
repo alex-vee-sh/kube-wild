@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -14,8 +13,9 @@ import (
 )
 
 type matchedRef struct {
-	ns, name string
-	labels   map[string]string
+	apiVersion, kind string
+	ns, name         string
+	labels           map[string]string
 }
 
 // errNoMatch is a sentinel returned when --fail-if-empty is set and nothing matched.
@@ -84,7 +84,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "    --preview [list|table]  Preview format\n")
 	fmt.Fprintf(os.Stderr, "    --no-color           Disable colored output\n\n")
 	fmt.Fprintf(os.Stderr, "  Other:\n")
-	fmt.Fprintf(os.Stderr, "    --batch-size N       Batch size for kubectl calls (default: 200)\n")
+	fmt.Fprintf(os.Stderr, "    --batch-size N       Objects per kubectl delete/describe call (default: 200)\n")
 	fmt.Fprintf(os.Stderr, "    --fail-if-empty      Exit 1 if no resources matched (for scripting)\n")
 	fmt.Fprintf(os.Stderr, "    --debug              Show debug output\n")
 	fmt.Fprintf(os.Stderr, "    --version/-v         Show version\n")
@@ -216,26 +216,10 @@ func runCommand(runner Runner, opts CLIOptions) error {
 		return runVerbPassthrough(runner, opts)
 	}
 
-	// Try discovery first with the resource as-is - let kubectl/oc handle shortnames and common forms
-	// Only resolve to canonical if discovery fails (likely a CRD that needs resolution)
+	// kubectl itself resolves shortnames, singular forms and CRDs
 	refs, err := discoverNames(runner, opts.Resource, opts.DiscoveryFlags)
 	if err != nil {
-		// Discovery failed - might be a CRD that needs canonical resolution
-		// Try resolving and retry discovery
-		if canon, resolveErr := resolveCanonicalResource(runner, opts.Resource); resolveErr == nil && canon != "" && canon != opts.Resource {
-			if opts.Debug {
-				fmt.Fprintf(os.Stderr, "[debug] discovery failed for %q, trying resolved form %q\n", opts.Resource, canon)
-			}
-			opts.Resource = canon
-			var retryErr error
-			refs, retryErr = discoverNames(runner, opts.Resource, opts.DiscoveryFlags)
-			if retryErr != nil {
-				return err // the first error is about what the user typed
-			}
-		} else {
-			// Resolution also failed or didn't change anything - return original error
-			return err
-		}
+		return err
 	}
 	if opts.Debug {
 		// quick diagnostics: show discovered items and their reasons for pods
@@ -576,7 +560,10 @@ func runCommand(runner Runner, opts CLIOptions) error {
 				labelsCopy[k] = v
 			}
 		}
-		matched = append(matched, matchedRef{ns: r.Namespace, name: r.Name, labels: labelsCopy})
+		matched = append(matched, matchedRef{
+			apiVersion: r.APIVersion, kind: r.Kind,
+			ns: r.Namespace, name: r.Name, labels: labelsCopy,
+		})
 	}
 	if opts.Debug {
 		fmt.Fprintf(os.Stderr, "[debug] matched after filters: %d\n", len(matched))
@@ -609,9 +596,9 @@ func runCommand(runner Runner, opts CLIOptions) error {
 				opts.FinalFlags = append([]string{"-L", opts.GroupByLabel}, opts.FinalFlags...)
 			}
 		}
-		return runVerbPerScope(runner, "get", opts, matched)
+		return runMatched(runner, "get", opts, matched)
 	case VerbDescribe:
-		return runVerbPerScope(runner, "describe", opts, matched)
+		return runMatched(runner, "describe", opts, matched)
 	case VerbTop:
 		return runTopVerb(runner, opts, matched)
 	case VerbDelete:
@@ -659,7 +646,7 @@ func runCommand(runner Runner, opts CLIOptions) error {
 		if opts.ServerDryRun {
 			opts.FinalFlags = append(opts.FinalFlags, "--dry-run=server")
 		}
-		return runVerbPerScope(runner, "delete", opts, matched)
+		return runMatched(runner, "delete", opts, matched)
 	default:
 		return fmt.Errorf("unsupported verb: %s", opts.Verb)
 	}
@@ -919,93 +906,30 @@ func isStderrTTY() bool {
 	return term.IsTerminal(int(os.Stderr.Fd()))
 }
 
-func runVerbPerScope(runner Runner, verb string, opts CLIOptions, matched []matchedRef) error {
-	showProgress := !isStderrTTY() && len(matched) >= progressThreshold && (verb == "get" || verb == "delete")
-	if !opts.AllNamespaces {
-		// Build targets as names only, ensure -n <ns> propagated
-		finalFlags := opts.FinalFlags
-		if opts.Namespace != "" {
-			finalFlags = append([]string{"-n", opts.Namespace}, stripNamespaceFlag(finalFlags)...)
-		}
-		var targets []string
-		for _, m := range matched {
-			targets = append(targets, m.name)
-		}
-		return runBatched(runner, verb, opts.Resource, targets, finalFlags, opts.ExtraFinal, opts.BatchSize, false, showProgress)
-	}
-	// All-namespaces
-	finalFlags := stripAllNamespacesFlag(stripNamespaceFlag(opts.FinalFlags))
+// runMatched runs a verb on the matched objects. It passes them in a file rather than by
+// name: kubectl looks up objects given by name at about 5 per second, but not those in a file.
+func runMatched(runner Runner, verb string, opts CLIOptions, matched []matchedRef) error {
+	flags := opts.FinalFlags
+	batchSize := opts.BatchSize
 	if verb == "get" {
-		// Prefer a single kubectl call with ns/name targets and -A so kubectl prints the NAMESPACE column
-		return runGetAcrossNamespaces(runner, opts, matched)
-	}
-	// For non-get verbs, detect cluster-scoped and avoid per-namespace iteration
-	if namespaced, err := isResourceNamespaced(runner, opts.Resource); err == nil && !namespaced {
-		var names []string
-		for _, m := range matched {
-			names = append(names, m.name)
-		}
-		return runBatched(runner, verb, opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false, showProgress)
-	}
-	nsToNames := map[string][]string{}
-	for _, m := range matched {
-		nsToNames[m.ns] = append(nsToNames[m.ns], m.name)
-	}
-	headerPrinted := false
-	for ns, names := range nsToNames {
-		flagsForNs := append([]string{"-n", ns}, finalFlags...)
-		if err := runBatched(runner, verb, opts.Resource, names, flagsForNs, opts.ExtraFinal, opts.BatchSize, headerPrinted, false); err != nil {
-			return err
-		}
-		if verb == "get" {
-			headerPrinted = true
+		// One call, so that the output is one table
+		batchSize = 0
+		if opts.AllNamespaces && len(matched) > 0 && matched[0].ns != "" {
+			flags = append([]string{"-A"}, flags...) // adds the NAMESPACE column
 		}
 	}
-	return nil
-}
-
-func runBatched(runner Runner, verb string, resource string, targets []string, finalFlags []string, extra []string, batchSize int, suppressFirstHeader bool, showProgress bool) error {
-	total := len(targets)
 	if batchSize <= 0 {
-		batchSize = total
-		if batchSize == 0 {
-			return nil
-		}
+		batchSize = len(matched)
 	}
-	verbLabel := strings.ToUpper(verb[:1]) + verb[1:]
-	for i := 0; i < total; i += batchSize {
-		j := i + batchSize
-		if j > total {
-			j = total
-		}
-		batch := targets[i:j]
+	total := len(matched)
+	showProgress := verb == "delete" && total >= progressThreshold && !isStderrTTY()
+	for start := 0; start < total; start += batchSize {
+		end := min(start+batchSize, total)
 		if showProgress {
-			fmt.Fprintf(os.Stderr, "\r%s %d/%d ...   ", verbLabel, j, total)
+			fmt.Fprintf(os.Stderr, "\rDelete %d/%d ...   ", end, total)
 		}
-		// Special-case logs: kubectl logs expects a single pod per invocation
-		if verb == "logs" {
-			for _, name := range batch {
-				args := []string{verb, name}
-				args = append(args, finalFlags...)
-				args = append(args, extra...)
-				if err := runner.RunKubectl(args); err != nil {
-					if showProgress {
-						fmt.Fprintln(os.Stderr)
-					}
-					return err
-				}
-			}
-			continue
-		}
-		args := []string{verb, resource}
-		args = append(args, batch...)
-		batchFlags := finalFlags
-		if verb == "get" && (i > 0 || suppressFirstHeader) {
-			batchFlags = append(batchFlags, "--no-headers=true")
-		}
-		args = append(args, batchFlags...)
-		args = append(args, extra...)
-		if err := runner.RunKubectl(args); err != nil {
+		err := runOnFile(runner, verb, matched[start:end], append(append([]string{}, flags...), opts.ExtraFinal...))
+		if err != nil {
 			if showProgress {
 				fmt.Fprintln(os.Stderr)
 			}
@@ -1018,87 +942,29 @@ func runBatched(runner Runner, verb string, resource string, targets []string, f
 	return nil
 }
 
-func ensureAllNamespacesFlag(flags []string) []string {
-	for _, f := range flags {
-		if f == "-A" || f == "--all-namespaces" {
-			return flags
+// runOnFile writes a manifest that identifies the objects and runs "kubectl <verb> -f" on it.
+func runOnFile(runner Runner, verb string, matched []matchedRef, flags []string) error {
+	type metadata struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace,omitempty"`
+	}
+	type object struct {
+		APIVersion string   `json:"apiVersion"`
+		Kind       string   `json:"kind"`
+		Metadata   metadata `json:"metadata"`
+	}
+	items := make([]object, len(matched))
+	for i, m := range matched {
+		if m.apiVersion == "" || m.kind == "" {
+			return fmt.Errorf("kubectl did not report the apiVersion and kind of %q", m.name)
 		}
+		items[i] = object{m.apiVersion, m.kind, metadata{m.name, m.ns}}
 	}
-	return append(flags, "-A")
-}
-
-// Run a single or batched kubectl get across namespaces using ns/name targets with -A,
-// so kubectl includes the NAMESPACE column.
-func runGetAcrossNamespaces(runner Runner, opts CLIOptions, matched []matchedRef) error {
-	// For cluster-scoped resources, avoid -A and fall back to normal batched get
-	if namespaced, err := isResourceNamespaced(runner, opts.Resource); err == nil && !namespaced {
-		finalFlags := stripAllNamespacesFlag(stripNamespaceFlag(opts.FinalFlags))
-		var names []string
-		for _, m := range matched {
-			names = append(names, m.name)
-		}
-		showProgress := !isStderrTTY() && len(matched) >= progressThreshold
-		return runBatched(runner, "get", opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false, showProgress)
-	}
-	// Use filtered List approach to let kubectl render a single table with NAMESPACE
-	finalFlags := stripAllNamespacesFlag(stripNamespaceFlag(opts.FinalFlags))
-	finalFlags = ensureAllNamespacesFlag(finalFlags)
-	return runGetAllNamespacesSingleTable(runner, opts, matched, finalFlags)
-}
-
-// runGetAllNamespacesSingleTable combines results into a single kubectl table by
-// filtering a JSON list and invoking kubectl once with -f.
-func runGetAllNamespacesSingleTable(runner Runner, opts CLIOptions, matched []matchedRef, finalFlags []string) error {
-	// Build keep set keyed by ns -> name
-	keep := map[string]map[string]bool{}
-	for _, m := range matched {
-		if keep[m.ns] == nil {
-			keep[m.ns] = map[string]bool{}
-		}
-		keep[m.ns][m.name] = true
-	}
-	// Get all as JSON
-	args := []string{"get", opts.Resource, "-A", "-o", "json"}
-	out, errOut, err := runner.CaptureKubectl(args)
-	if err != nil {
-		if len(errOut) > 0 {
-			return errors.New(strings.TrimSpace(string(errOut)))
-		}
-		return err
-	}
-	type metaOnly struct {
-		Metadata struct {
-			Name      string `json:"name"`
-			Namespace string `json:"namespace"`
-		} `json:"metadata"`
-	}
-	type listRaw struct {
-		Items []json.RawMessage `json:"items"`
-	}
-	var lr listRaw
-	if err := json.Unmarshal(out, &lr); err != nil {
-		return fmt.Errorf("failed to parse kubectl json output: %w", err)
-	}
-	var filtered []json.RawMessage
-	for _, item := range lr.Items {
-		var mo metaOnly
-		if err := json.Unmarshal(item, &mo); err != nil {
-			continue
-		}
-		if keep[mo.Metadata.Namespace][mo.Metadata.Name] {
-			filtered = append(filtered, item)
-		}
-	}
-	list := struct {
-		APIVersion string            `json:"apiVersion"`
-		Kind       string            `json:"kind"`
-		Items      []json.RawMessage `json:"items"`
-	}{APIVersion: "v1", Kind: "List", Items: filtered}
-	payload, err := json.Marshal(list)
+	payload, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "List", "items": items})
 	if err != nil {
 		return err
 	}
-	// write to temp file (simpler than extending Runner for stdin)
+	// A file rather than stdin, because kubectl may need stdin for its own prompts
 	tmp, err := os.CreateTemp("", "kubectl-wild-*.json")
 	if err != nil {
 		return err
@@ -1111,10 +977,7 @@ func runGetAllNamespacesSingleTable(runner Runner, opts CLIOptions, matched []ma
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	callArgs := []string{"get", "-f", tmp.Name()}
-	callArgs = append(callArgs, finalFlags...)
-	callArgs = append(callArgs, opts.ExtraFinal...)
-	return runner.RunKubectl(callArgs)
+	return runner.RunKubectl(append([]string{verb, "-f", tmp.Name()}, flags...))
 }
 
 func colorize(s string, red bool, noColor bool) string {
@@ -1207,18 +1070,5 @@ func previewAsList(opts CLIOptions, matched []matchedRef) {
 func previewAsTable(runner Runner, opts CLIOptions, matched []matchedRef) error {
 	// The preview is a plain get, which rejects delete flags such as --force
 	opts.FinalFlags, opts.ExtraFinal = nil, nil
-	// Align with kubectl: when -A, use ns/name targets so NAMESPACE column is shown
-	if opts.AllNamespaces {
-		return runGetAcrossNamespaces(runner, opts, matched)
-	}
-	// Single-namespace table preview: get <resource> <names...> -n <ns>
-	finalFlags := opts.FinalFlags
-	if opts.Namespace != "" {
-		finalFlags = append([]string{"-n", opts.Namespace}, stripNamespaceFlag(finalFlags)...)
-	}
-	var names []string
-	for _, m := range matched {
-		names = append(names, m.name)
-	}
-	return runBatched(runner, "get", opts.Resource, names, finalFlags, opts.ExtraFinal, opts.BatchSize, false, false)
+	return runMatched(runner, "get", opts, matched)
 }
