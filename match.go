@@ -270,11 +270,24 @@ func (m Matcher) AnnotationsAllowed(annotations map[string]string) bool {
 	return true
 }
 
+// Matches applies the include and exclude patterns to a bare name.
 func (m Matcher) Matches(name string) bool {
+	return m.MatchesRef("", name)
+}
+
+// MatchesRef applies the include and exclude patterns to an object. Patterns match the name
+// only, except that a pattern containing "/" is matched against "namespace/name".
+func (m Matcher) MatchesRef(namespace, name string) bool {
 	n := name
 	if m.IgnoreCase {
 		// Fast path: check if already lowercase to avoid allocation
 		n = toLowerFast(n)
+	}
+	target := func(pattern string) string {
+		if namespace != "" && strings.Contains(pattern, "/") {
+			return namespace + "/" + n
+		}
+		return n
 	}
 
 	// includes
@@ -283,12 +296,12 @@ func (m Matcher) Matches(name string) bool {
 		for i, inc := range m.Includes {
 			if m.Mode == MatchRegex && len(m.IncludeRegexes) > i && m.IncludeRegexes[i] != nil {
 				// Use pre-compiled regex
-				if m.IncludeRegexes[i].MatchString(n) {
+				if m.IncludeRegexes[i].MatchString(target(inc)) {
 					matched = true
 					break
 				}
 			} else {
-				if matchSingleWithDistance(m.Mode, m.IgnoreCase, n, inc, m.FuzzyMaxDistance) {
+				if matchSingleWithDistance(m.Mode, m.IgnoreCase, target(inc), inc, m.FuzzyMaxDistance) {
 					matched = true
 					break
 				}
@@ -303,11 +316,11 @@ func (m Matcher) Matches(name string) bool {
 	for i, exc := range m.Excludes {
 		if m.Mode == MatchRegex && len(m.ExcludeRegexes) > i && m.ExcludeRegexes[i] != nil {
 			// Use pre-compiled regex
-			if m.ExcludeRegexes[i].MatchString(n) {
+			if m.ExcludeRegexes[i].MatchString(target(exc)) {
 				return false
 			}
 		} else {
-			if matchSingleWithDistance(m.Mode, m.IgnoreCase, n, exc, m.FuzzyMaxDistance) {
+			if matchSingleWithDistance(m.Mode, m.IgnoreCase, target(exc), exc, m.FuzzyMaxDistance) {
 				return false
 			}
 		}
@@ -511,52 +524,6 @@ func levenshteinBounded(a, b string, maxDist int) int {
 		prev, curr = curr, prev
 	}
 	result := prev[lb]
-	rows.prev, rows.curr = prev, curr
-	levenshteinPool.Put(rows)
-	return result
-}
-
-func levenshtein(a, b string) int {
-	if a == b {
-		return 0
-	}
-	la, lb := len(a), len(b)
-	if la == 0 {
-		return lb
-	}
-	if lb == 0 {
-		return la
-	}
-	// Get pooled rows to avoid allocations
-	rows := levenshteinPool.Get().(*levenshteinRows)
-	// Ensure slices are large enough
-	needed := lb + 1
-	if cap(rows.prev) < needed {
-		rows.prev = make([]int, needed)
-		rows.curr = make([]int, needed)
-	}
-	prev := rows.prev[:needed]
-	curr := rows.curr[:needed]
-	for j := 0; j <= lb; j++ {
-		prev[j] = j
-	}
-	for i := 1; i <= la; i++ {
-		curr[0] = i
-		ca := a[i-1]
-		for j := 1; j <= lb; j++ {
-			cost := 0
-			if ca != b[j-1] {
-				cost = 1
-			}
-			del := prev[j] + 1
-			ins := curr[j-1] + 1
-			sub := prev[j-1] + cost
-			curr[j] = min3(del, ins, sub)
-		}
-		prev, curr = curr, prev
-	}
-	result := prev[lb]
-	// Return rows to pool (swap back if needed to maintain consistency)
 	rows.prev, rows.curr = prev, curr
 	levenshteinPool.Put(rows)
 	return result

@@ -112,6 +112,15 @@ func main() {
 		printUsage()
 		return
 	}
+	for _, arg := range argv[1:] {
+		if arg == "--" {
+			break
+		}
+		if arg == "-h" || arg == "--help" {
+			printUsage()
+			return
+		}
+	}
 
 	if argv[0] == "-v" || argv[0] == "--version" || argv[0] == "version" {
 		// Print version info and exit
@@ -162,7 +171,25 @@ func runVerbPassthrough(runner Runner, opts CLIOptions) error {
 	return runner.RunKubectl(args)
 }
 
+// isPodResource reports whether a resource argument means pods.
+func isPodResource(resource string) bool {
+	switch strings.ToLower(resource) {
+	case "pods", "pod", "po", "pods.v1", "pods.v1.":
+		return true
+	}
+	return false
+}
+
 func runCommand(runner Runner, opts CLIOptions) error {
+	if len(opts.ConnectionFlags) > 0 {
+		runner = connectionRunner{Runner: runner, flags: opts.ConnectionFlags}
+	}
+	// Never ignore a filter: a wider match than the user asked for is dangerous with delete
+	hasPodFilters := len(opts.PodStatuses) > 0 || opts.Unhealthy || opts.RestartExpr != "" ||
+		opts.ContainersNotReady || len(opts.ReasonFilters) > 0
+	if hasPodFilters && !isPodResource(opts.Resource) {
+		return fmt.Errorf("pod health filters (--unhealthy, --pod-status, --restarts, --containers-not-ready, --reason) only work with pods, got: %s", opts.Resource)
+	}
 	// Optimization: if pattern is "*" (match all) and no filters are applied, skip discovery
 	// and pass through directly to kubectl for better performance
 	// Only do this for simple cases - if there are special behaviors needed, use discovery
@@ -200,9 +227,10 @@ func runCommand(runner Runner, opts CLIOptions) error {
 				fmt.Fprintf(os.Stderr, "[debug] discovery failed for %q, trying resolved form %q\n", opts.Resource, canon)
 			}
 			opts.Resource = canon
-			refs, err = discoverNames(runner, opts.Resource, opts.DiscoveryFlags)
-			if err != nil {
-				return err
+			var retryErr error
+			refs, retryErr = discoverNames(runner, opts.Resource, opts.DiscoveryFlags)
+			if retryErr != nil {
+				return err // the first error is about what the user typed
 			}
 		} else {
 			// Resolution also failed or didn't change anything - return original error
@@ -214,7 +242,7 @@ func runCommand(runner Runner, opts CLIOptions) error {
 		fmt.Fprintf(os.Stderr, "[debug] discovered %d %s\n", len(refs), opts.Resource)
 		fmt.Fprintf(os.Stderr, "[debug] mode=%v includes=%v excludes=%v ignoreCase=%v nsFilters: exact=%v prefix=%v regex=%v statuses=%v\n", opts.Mode, opts.Include, opts.Exclude, opts.IgnoreCase, opts.NsExact, opts.NsPrefix, opts.NsRegex, opts.PodStatuses)
 		fmt.Fprintf(os.Stderr, "[debug] flags: AllNamespaces=%v Namespace=%q DiscoveryFlags=%v FinalFlags=%v\n", opts.AllNamespaces, opts.Namespace, opts.DiscoveryFlags, opts.FinalFlags)
-		if opts.Resource == "pods" {
+		if isPodResource(opts.Resource) {
 			shown := 0
 			for _, r := range refs {
 				if shown >= 50 { // cap output
@@ -411,14 +439,7 @@ func runCommand(runner Runner, opts CLIOptions) error {
 			continue
 		}
 		// 2. Name matching (moderate cost - pattern matching)
-		nameMatches := matcher.Matches(r.Name)
-		if !nameMatches && opts.AllNamespaces {
-			// Only compute nsname if we're doing all-namespaces matching
-			// Simple concatenation is faster than strings.Builder for short strings
-			nsname := r.Namespace + "/" + r.Name
-			nameMatches = matcher.Matches(nsname)
-		}
-		if !nameMatches {
+		if !matcher.MatchesRef(r.Namespace, r.Name) {
 			continue
 		}
 		// 3. Label filters (more expensive - map lookups and pattern matching)
@@ -447,7 +468,7 @@ func runCommand(runner Runner, opts CLIOptions) error {
 			}
 		}
 		// Pod status filters (only when resource == pods)
-		if opts.Resource == "pods" && len(opts.PodStatuses) > 0 {
+		if len(opts.PodStatuses) > 0 {
 			matchesAny := false
 			// Pre-lowercase pod phase once for comparison
 			phaseLower := ""
@@ -507,24 +528,24 @@ func runCommand(runner Runner, opts CLIOptions) error {
 			}
 		}
 		// Restart expression filter
-		if opts.Resource == "pods" && opts.RestartExpr != "" {
+		if opts.RestartExpr != "" {
 			if !compareIntExpr(r.TotalRestarts, opts.RestartExpr) {
 				continue
 			}
 		}
 		// Containers not ready
-		if opts.Resource == "pods" && opts.ContainersNotReady {
+		if opts.ContainersNotReady {
 			if r.NotReadyContainers == 0 {
 				continue
 			}
 		}
 		// Reason filters (optionally container-scoped)
-		if opts.Resource == "pods" && len(opts.ReasonFilters) > 0 {
+		if len(opts.ReasonFilters) > 0 {
 			if !reasonsMatch(r, opts.ReasonFilters, opts.ContainerScope) {
 				continue
 			}
 		}
-		if opts.Resource == "pods" && opts.Unhealthy {
+		if opts.Unhealthy {
 			// unhealthy: everything that is NOT clean Running and NOT Succeeded
 			// Optimize: use direct comparison first, then EqualFold if needed
 			isRunningClean := r.PodPhase == "Running" || strings.EqualFold(r.PodPhase, "Running")
@@ -860,6 +881,10 @@ func runTopVerb(runner Runner, opts CLIOptions, matched []matchedRef) error {
 			}
 		}
 	}
+	// Without names, let a label or field selector still narrow what kubectl shows
+	if topSubcommand == "pods" && len(targets) == 0 {
+		finalFlags = append(finalFlags, stripAllNamespacesFlag(stripNamespaceFlag(opts.DiscoveryFlags))...)
+	}
 	// For nodes, remove any namespace flags (cluster-scoped)
 	if topSubcommand == "nodes" {
 		finalFlags = stripAllNamespacesFlag(stripNamespaceFlag(finalFlags))
@@ -1180,6 +1205,8 @@ func previewAsList(opts CLIOptions, matched []matchedRef) {
 }
 
 func previewAsTable(runner Runner, opts CLIOptions, matched []matchedRef) error {
+	// The preview is a plain get, which rejects delete flags such as --force
+	opts.FinalFlags, opts.ExtraFinal = nil, nil
 	// Align with kubectl: when -A, use ns/name targets so NAMESPACE column is shown
 	if opts.AllNamespaces {
 		return runGetAcrossNamespaces(runner, opts, matched)

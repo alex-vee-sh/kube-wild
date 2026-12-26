@@ -132,7 +132,9 @@ kubectl wild top nodes 'worker-*'
 kubectl wild top pods -A --containers 'high-cpu-*'
 ```
 
-- Flags after the pattern are passed through to `kubectl` (e.g., `-n`, `-A`, `-l`).
+- `kubectl` flags such as `-n`, `-A`, `-l`, `-o` and `--context` are passed to the `kubectl` calls they apply to. Unknown flags are an error; put a flag after `--` to send it to the final `kubectl` command unchecked.
+- Patterns match resource names. With `-A`, a pattern that contains a `/` matches `namespace/name`, e.g. `'prod/web-*'`.
+- Pod health filters (`--unhealthy`, `--pod-status`, `--restarts`, `--containers-not-ready`, `--reason`) only work with pods.
 - For `get`, output is rendered as a single kubectl table; with `-A` the NAMESPACE column is included, like kubectl.
 - For `describe`, the plugin runs `kubectl describe` on the matched set.
 - For `delete`, the plugin previews matches and always asks for confirmation (`y/N`). The prompt is bright red by default to prevent accidents.
@@ -190,7 +192,7 @@ Notes
 -----
 
 - Supported wildcards: `*` (any sequence), `?` (single char). Matching is case-sensitive.
-- Place flags after the pattern; flags before the pattern are not currently parsed.
+- Put the resource right after the verb. If a flag comes first, the resource is `pods` and other words are patterns.
 - The plugin shells out to `kubectl` and therefore respects your current context, kubeconfig, RBAC, etc.
 - Logs are intentionally not supported; prefer `stern` for logs use-cases.
 

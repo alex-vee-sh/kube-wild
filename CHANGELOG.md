@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Safety: pod health filters (`--unhealthy`, `--pod-status`, `--restarts`, `--containers-not-ready`, `--reason`) now work with `po` and `pod`. They used to be ignored unless the resource was typed `pods`, so `delete po --unhealthy` selected every pod. With any other resource they are now an error.
+- Safety: with `-A`, `--exclude` is always honored, and patterns match the resource name only. A pattern that contains a `/`, such as `prod/web-*`, matches `namespace/name`.
+- Fix: kubectl flags with a separate value work (`-o wide`, `-l app=web`, `--context prod`), as do compact forms (`-owide`, `-nprod`, `--ns=prod`). The value used to be read as a name pattern.
+- Fix: `--context`, `--kubeconfig` and similar flags now apply to every kubectl call.
+- Fix: delete-only flags such as `--force` and `--grace-period 0` work, and `--dry-run=client` and `--dry-run=server` are accepted.
+- Fix: `--regex`, `--contains` and `--fuzzy` without a pattern match everything. `--prefix` with `--regex` matches the literal prefix; with `--contains` or `--fuzzy` it is an error.
+- Change: unknown flags are an error. Put a flag after `--` to send it to the final kubectl command unchecked. `--all`, `-f`, `-k`, `-R` and `--raw` are rejected because they select resources without the pattern.
+- CI: tests, linting, vulnerability scanning and an end-to-end test on a real cluster run on every pull request.
+
+## v1.0.12
+
 - UX: `--fail-if-empty` flag — exit 1 when no resources matched (for scripting and pipelines)
 - UX: zero-match hint — show a tip when nothing matched ("Tip: use a prefix like 'name*' or --contains/--regex")
 - UX: delete confirm prompt now includes count and resource name ("Delete 12 pods? [y/N]")
